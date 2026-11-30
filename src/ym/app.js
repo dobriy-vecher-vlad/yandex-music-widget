@@ -16,7 +16,8 @@ function isInstalled() {
 function isRunning() {
   return new Promise((resolve) => {
     execFile('tasklist', ['/FI', `IMAGENAME eq ${EXE_NAME}`, '/FO', 'CSV', '/NH'], { encoding: 'utf8' }, (err, out) => {
-      resolve(!err && out.includes(EXE_NAME));
+      // tasklist пишет в OEM-кодировке консоли, кириллица в имени может не совпасть — ищем любую строку с .exe
+      resolve(!err && /\.exe"/i.test(out));
     });
   });
 }
@@ -26,8 +27,9 @@ function isRunning() {
 function hasPortFlag(port) {
   const script = `(Get-CimInstance Win32_Process -Filter "Name='${EXE_NAME}'").CommandLine -join "\\n"`;
   return new Promise((resolve) => {
-    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8', windowsHide: true }, (err, out) => {
-      resolve(!err && out.includes(`--remote-debugging-port=${port}`));
+    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8', windowsHide: true, timeout: 8000 }, (err, out) => {
+      // не смогли спросить (медленный WMI, таймаут) — считаем, что порт есть: лучше не трогать работающую Яндекс Музыку
+      resolve(err ? true : out.includes(`--remote-debugging-port=${port}`));
     });
   });
 }
@@ -42,6 +44,7 @@ function kill() {
 // из браузера к нему подключиться не смогут — только локальные процессы.
 function launch(port) {
   const child = spawn(EXE_PATH, [`--remote-debugging-port=${port}`], { detached: true, stdio: 'ignore' });
+  child.on('error', () => {}); // exe занят обновлением или удалён — не роняем виджет
   child.unref();
 }
 
@@ -53,7 +56,9 @@ async function relaunch(port) {
 
 // Обычный запуск exe второй раз просто разворачивает уже открытое окно (single instance).
 function focus() {
-  spawn(EXE_PATH, [], { detached: true, stdio: 'ignore' }).unref();
+  const child = spawn(EXE_PATH, [], { detached: true, stdio: 'ignore' });
+  child.on('error', () => {});
+  child.unref();
 }
 
 // --- ярлыки Яндекс Музыки ---

@@ -12,11 +12,14 @@ const CACHE_LIMIT = 1000; // больше записей не храним: са
 
 const cacheFile = () => path.join(app.getPath('userData'), 'lyrics-cache.json');
 let cache = null;
+let saving = false;
+let dirty = false;
 
 function loadCache() {
   if (cache) return cache;
   try {
-    cache = JSON.parse(fs.readFileSync(cacheFile(), 'utf8'));
+    const parsed = JSON.parse(fs.readFileSync(cacheFile(), 'utf8'));
+    cache = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
   } catch {
     cache = {};
   }
@@ -29,7 +32,24 @@ function saveCache() {
     keys.sort((a, b) => cache[a].at - cache[b].at);
     for (const key of keys.slice(0, keys.length - CACHE_LIMIT)) delete cache[key];
   }
-  fs.writeFile(cacheFile(), JSON.stringify(cache), () => {});
+  // Записи не накладываются друг на друга и файл не остаётся недописанным: пишем во временный и переименовываем.
+  if (saving) {
+    dirty = true;
+    return;
+  }
+  saving = true;
+  const tmp = cacheFile() + '.tmp';
+  fs.writeFile(tmp, JSON.stringify(cache), (err) => {
+    const done = () => {
+      saving = false;
+      if (dirty) {
+        dirty = false;
+        saveCache();
+      }
+    };
+    if (err) return done();
+    fs.rename(tmp, cacheFile(), done);
+  });
 }
 
 // Названия загруженных файлов часто содержат мусор: «(feat. …)», «[Official Video]», «prod. …».

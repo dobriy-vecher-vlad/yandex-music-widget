@@ -1,6 +1,6 @@
 const path = require('path');
 const fs = require('fs');
-const { app, BrowserWindow, Menu, Tray, globalShortcut, ipcMain, nativeImage, protocol, screen } = require('electron');
+const { app, BrowserWindow, Menu, Tray, globalShortcut, ipcMain, nativeImage, powerMonitor, protocol, screen } = require('electron');
 
 const ym = require('../ym/app');
 const { Bridge } = require('../ym/bridge');
@@ -216,11 +216,20 @@ async function heal(reason) {
     const info = win32.inspect(win, glowWin);
     if (isShown() && info.cloaked) problems.push('окно спрятано DWM');
     if (isShown() && info.glowAbove) problems.push('подложка выше виджета');
-    const page = isShown() ? await win.webContents.executeJavaScript('document.visibilityState').catch(() => '?') : 'visible';
+    if (!glow.isInSync()) problems.push('подложка разошлась с виджетом по положению или видимости');
+    // страница могла остановить свой цикл кадров: ей не пришло «показан», пока Windows возвращала окно
+    if (isShown()) send('ui:shown', true);
+    const page = isShown()
+      ? await Promise.race([
+        win.webContents.executeJavaScript('document.visibilityState'),
+        new Promise((resolve) => setTimeout(() => resolve('не отвечает'), 2000)),
+      ]).catch(() => '?')
+      : 'visible';
     if (page !== 'visible') problems.push(`страница: ${page}`);
     if (!problems.length) return;
 
     log(`самопроверка (${reason}): ${problems.join('; ')} — восстанавливаю`);
+    glow.resync();
     if (glowMinimized) {
       glowWin.restore();
       glowWin.showInactive();
@@ -235,11 +244,24 @@ async function heal(reason) {
       win32.bringToTop(win);
     }
     restack();
-    win.webContents.invalidate();
-    win32.redraw(win);
+    forceRepaint();
   } finally {
     healing = false;
   }
+}
+
+// Прозрачное окно после игры на весь экран, сна или блокировки может остаться с пустой картинкой, хотя
+// Windows и Electron считают его видимым: тогда видна одна подложка. Невидимое для пользователя изменение
+// размера на 1 px туда и обратно заставляет Chromium пересоздать поверхность окна.
+function forceRepaint() {
+  if (!win || win.isDestroyed()) return;
+  if (!drag && !resizing && isShown()) {
+    const b = win.getBounds();
+    win.setBounds({ ...b, width: b.width + 1 });
+    win.setBounds(b);
+  }
+  win.webContents.invalidate();
+  win32.redraw(win);
 }
 
 // свои окна (подложка, слайдер над кнопкой) перекрытием не считаются
@@ -543,8 +565,15 @@ function setLinked(enabled) {
 function startBridge() {
   bridge = new Bridge(CDP_PORT);
   bridge.on('connection', (connected) => {
-    refreshStatus();
     if (connected) syncMeter();
+    else {
+      // Яндекс Музыку закрыли или она упала: прежнее «играет» не должно висеть в Discord, свечении и обновлении
+      lastState = null;
+      discord.onPlayerState(null);
+      glow.onPlayerState({ ready: false });
+      send('ym:state', { ready: false });
+    }
+    refreshStatus();
   });
   bridge.on('log', (line) => console.log('[bridge]', line));
   bridge.on('message', (msg) => {
@@ -559,6 +588,8 @@ function startBridge() {
       discord.onPosition(msg);
     } else if (msg.type === 'meter') {
       glow.onMeter(msg);
+    } else if (msg.type === 'hello') {
+      syncMeter();
     }
   });
   bridge.start();
@@ -577,6 +608,7 @@ function registerIpc() {
     settings: { mode: settings.mode, panel: settings.panel, pinned: settings.pinned, glow: settings.glow, glowLevel: settings.glowLevel, videoCovers: settings.videoCovers },
     status,
     state: lastState,
+    shown: isShown(),
   }));
 
   ipcMain.handle('ym:act', (_e, name, args) => bridge.act(name, args));
@@ -607,6 +639,7 @@ function registerIpc() {
   // и магнит к краям прямо во время движения.
   ipcMain.on('drag:start', (_e, { screenX, screenY }) => {
     popup.hide();
+    geo.cancelAnimation(win);
     const b = win.getBounds();
     drag = { dx: screenX - b.x, dy: screenY - b.y, width: b.width, height: b.height };
   });
@@ -621,6 +654,7 @@ function registerIpc() {
   // оставалась квадратной, а у полосы не менялась высота.
   ipcMain.on('resize:start', (_e, { edge, screenX, screenY }) => {
     if (view !== 'player') return; // экран состояния фиксированного размера
+    geo.cancelAnimation(win);
     resizing = { edge, bounds: win.getBounds(), cursor: { x: screenX, y: screenY }, dims: settings.dims };
   });
   ipcMain.on('resize:move', (_e, { screenX, screenY }) => {
@@ -703,8 +737,25 @@ app.whenReady().then(async () => {
   });
   app.on('render-process-gone', (_e, contents, details) => {
     log(`страница завершилась: ${details.reason}`);
-    if (win && contents === win.webContents) win.reload();
+    if (win && !win.isDestroyed() && contents === win.webContents) win.reload();
+    else if (glowWin && !glowWin.isDestroyed() && contents === glowWin.webContents) glowWin.reload();
   });
+  // Сон, выход из сна и разблокировка: поверхность прозрачного окна часто теряется, а Windows об этом молчит.
+  for (const event of ['resume', 'unlock-screen']) {
+    powerMonitor.on(event, () => {
+      log(`система: ${event} — проверяю окно виджета`);
+      setTimeout(() => heal(event), 1500);
+      setTimeout(() => { if (wantShown && isShown()) forceRepaint(); }, 2500);
+    });
+  }
+  // Зависшая страница виджета: ждём немного и, если не ожила, перезагружаем.
+  let hung = false;
+  win?.on('unresponsive', () => {
+    hung = true;
+    log('страница виджета не отвечает');
+    setTimeout(() => { if (hung && win && !win.isDestroyed()) win.reload(); }, 5000);
+  });
+  win?.on('responsive', () => { hung = false; });
 });
 
 app.on('window-all-closed', (e) => e.preventDefault());

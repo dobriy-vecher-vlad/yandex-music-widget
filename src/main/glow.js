@@ -146,4 +146,20 @@ function onMeter(msg) {
   send('glow:meter', msg);
 }
 
-module.exports = { create, attach, setPinned, raise, toTop, setEnabled, setLevel, setThumbOverflow, onPlayerState, onMeter, MARGIN };
+// Для самопроверки (main.heal): подложка должна лежать ровно вокруг виджета и быть показана вместе с ним.
+// Окно виджета Windows может сдвинуть сама (смена DPI, переподключение монитора) без события для подложки.
+function isInSync() {
+  if (!glowWin || !widget || widget.isDestroyed() || glowWin.isDestroyed()) return true;
+  const b = widget.getBounds();
+  const g = glowWin.getBounds();
+  const shown = widget.isVisible() && !widget.isMinimized();
+  return shown === glowWin.isVisible()
+    && (!shown || (g.x === b.x - MARGIN && g.y === b.y - MARGIN && g.width === b.width + 2 * MARGIN && g.height === b.height + 2 * MARGIN));
+}
+
+function resync() {
+  syncVisibility();
+  follow();
+}
+
+module.exports = { create, attach, setPinned, raise, toTop, setEnabled, setLevel, setThumbOverflow, onPlayerState, onMeter, isInSync, resync, MARGIN };

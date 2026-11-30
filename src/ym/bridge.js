@@ -148,13 +148,17 @@ class Bridge extends EventEmitter {
         return;
       }
       const id = ++this.seq;
-      this.pending.set(id, { resolve, reject });
+      // ответ мог не прийти (команда ждёт загрузки трека, страница зависла) — не держим запрос вечно
+      const timer = setTimeout(() => {
+        if (this.pending.delete(id)) reject(new Error('Яндекс Музыка не ответила вовремя'));
+      }, 20000);
+      this.pending.set(id, { resolve: (v) => { clearTimeout(timer); resolve(v); }, reject: (e) => { clearTimeout(timer); reject(e); } });
       this.ws.send(JSON.stringify({ id, method, params }));
     });
   }
 
   async act(name, args = []) {
-    const expression = `window.__ymw.act(${JSON.stringify(name)}, ${JSON.stringify(args)})`;
+    const expression = `window.__ymw ? window.__ymw.act(${JSON.stringify(name)}, ${JSON.stringify(args)}) : Promise.reject(new Error('__ymw missing'))`;
     let result = await this.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
     if (result.exceptionDetails && /__ymw/.test(JSON.stringify(result.exceptionDetails))) {
       // Страница перезагрузилась, а скрипт из addScriptToEvaluateOnNewDocument ещё не отработал.

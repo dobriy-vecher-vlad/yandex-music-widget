@@ -211,6 +211,8 @@ document.addEventListener('pointerdown', (e) => {
 });
 document.addEventListener('pointermove', (e) => {
   if (!pending) return;
+  // кнопку уже отпустили, а pointerup не дошёл: без этого окно «прилипало» бы к курсору
+  if (!(e.buttons & 1)) return endDrag();
   if (!pending.started) {
     if (Math.hypot(e.screenX - pending.x, e.screenY - pending.y) < 4) return;
     // Захват — только когда движение началось: иначе обычный клик (по обложке в полосе) уходит на корень документа.
@@ -254,6 +256,14 @@ $$('[data-slider]').forEach((slider) => {
     slider.classList.remove('is-seeking');
     act('seek', value);
   });
+  // Потеряли захват (окно спрятали, всплыло другое окно): отпускания не будет — отменяем перемотку, не применяя её.
+  const cancelSeek = () => {
+    if (seeking?.slider !== slider) return;
+    seeking = null;
+    slider.classList.remove('is-seeking');
+  };
+  slider.addEventListener('pointercancel', cancelSeek);
+  slider.addEventListener('lostpointercapture', cancelSeek);
 });
 
 // Высота выезжающей части обложки — на неё в покое сдвинут нижний блок (см. .art-bottom в styles.css)
@@ -378,12 +388,26 @@ function renderLike() {
   });
 }
 
+// Обложка не загрузилась (адрес сменился, нет сети, 404): убираем src, и под <img> видна заглушка из CSS.
+// Событие error не всплывает — слушаем на фазе перехвата.
+document.addEventListener('error', (e) => {
+  const img = e.target;
+  if (!(img instanceof HTMLImageElement)) return;
+  if (img.dataset.bind === 'cover') {
+    img.dataset.failed = img.getAttribute('src') || '';
+    img.removeAttribute('src');
+  } else if (img.closest('.row-cover')) {
+    img.remove();
+  }
+}, true);
+
 function renderTrack() {
   const t = state.track;
   bindAll('title', (el) => setRunText(el, t ? t.title + (t.version ? ` · ${t.version}` : '') : ''));
   bindAll('artists', (el) => setRunText(el, t ? artistsText(t) : ''));
   bindAll('cover', (el) => {
-    const src = t?.cover || '';
+    // адрес, который уже не загрузился, повторно не просим: иначе каждое обновление состояния дёргало бы сеть
+    const src = t?.cover && el.dataset.failed !== t.cover ? t.cover : '';
     if (el.getAttribute('src') !== src) src ? el.setAttribute('src', src) : el.removeAttribute('src');
   });
   if (t?.averageColor) {
@@ -826,7 +850,18 @@ function applyState(raw) {
   const next = withSkip(raw);
   const trackChanged = next.track?.id !== state?.track?.id;
   state = next;
-  if (!state.ready) return renderStatus();
+  if (trackChanged && seeking) {
+    // перемотка по таймлайну старого трека не должна применяться к новому
+    seeking.slider.classList.remove('is-seeking');
+    seeking = null;
+  }
+  if (!state.ready) {
+    // Яндекс Музыка закрылась: ни видео, ни «играет» (и свечение вместе с ним) продолжаться не должны
+    base = { ...base, playing: false };
+    app.classList.remove('is-playing');
+    syncVideo();
+    return renderStatus();
+  }
   document.body.classList.toggle('ym-light-theme', state.theme === 'light');
   document.body.classList.toggle('ym-dark-theme', state.theme !== 'light');
   base = { position: state.position, at: performance.now(), playing: state.playing };
@@ -849,6 +884,7 @@ async function loadSprite() {
   await loadSprite();
   const init = await window.widget.init();
   Object.assign(ui, init.settings, { status: init.status });
+  shown = init.shown !== false; // запуск в фоне: окно скрыто, цикл кадров не нужен
   renderLayout();
   if (init.state) applyState(init.state);
   renderStatus();
@@ -875,5 +911,5 @@ async function loadSprite() {
       startFrames();
     }
   });
-  startFrames();
+  if (shown) startFrames();
 })();

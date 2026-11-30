@@ -17,7 +17,7 @@ const clamp = (value, key) => Math.round(Math.min(DIMS[key].max, Math.max(DIMS[k
 
 function normalizeDims(dims = {}) {
   const out = {};
-  for (const key of Object.keys(DIMS)) out[key] = clamp(dims[key] ?? DIMS[key].def, key);
+  for (const key of Object.keys(DIMS)) out[key] = clamp(Number.isFinite(dims[key]) ? dims[key] : DIMS[key].def, key);
   return out;
 }
 
@@ -85,8 +85,9 @@ function magnetize(bounds) {
 // Не даёт окну уехать за пределы рабочей области (смена мониторов, раскрытие панели у края).
 function clampToArea(bounds) {
   const area = workAreaFor(bounds);
-  const x = Math.min(Math.max(bounds.x, area.x), area.x + area.width - bounds.width);
-  const y = Math.min(Math.max(bounds.y, area.y), area.y + area.height - bounds.height);
+  // верхний левый угол всегда на экране, даже если окно больше рабочей области
+  const x = Math.max(area.x, Math.min(bounds.x, area.x + area.width - bounds.width));
+  const y = Math.max(area.y, Math.min(bounds.y, area.y + area.height - bounds.height));
   return { ...bounds, x, y };
 }
 
@@ -111,6 +112,11 @@ const easeOutCubic = (t) => 1 - Math.pow(1 - t, 3);
 
 const animations = new WeakMap();
 
+// Жест перетаскивания или изменения размера отменяет идущую анимацию, иначе они борются за границы окна.
+function cancelAnimation(win) {
+  clearInterval(animations.get(win));
+}
+
 function animateBounds(win, target, duration = 220) {
   clearInterval(animations.get(win));
   const from = win.getBounds();
@@ -131,4 +137,4 @@ function animateBounds(win, target, duration = 220) {
   animations.set(win, timer);
 }
 
-module.exports = { normalizeDims, sizeFor, resizeFromEdge, magnetize, clampToArea, defaultPosition, resizeAnchored, animateBounds };
+module.exports = { normalizeDims, sizeFor, resizeFromEdge, magnetize, clampToArea, defaultPosition, resizeAnchored, animateBounds, cancelAnimation };

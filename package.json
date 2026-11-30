@@ -1,7 +1,7 @@
 {
   "name": "yandex-music-widget",
   "productName": "Yandex Music Widget",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Виджет плеера для Яндекс Музыки на Windows 11",
   "author": "Oleg Poletsky",
   "license": "UNLICENSED",

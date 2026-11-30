@@ -2,7 +2,9 @@
 // внутреннее устройство приложения: при обновлении Яндекс Музыки правки — только здесь.
 // Наружу отдаёт снимки состояния через binding __ymwPush и принимает команды через __ymw.act().
 (() => {
-  const VERSION = 21;
+  const VERSION = 23;
+  // Скрипт попадает во все фреймы страницы (капча, паспорт и т. п.): работать должен только главный.
+  if (window.top !== window) return;
   if (window.__ymw && window.__ymw.version === VERSION) return;
   if (window.__ymw) window.__ymw.stop();
 
@@ -46,7 +48,14 @@
     return current && current.entity.likeStore;
   };
 
-  const coverUrl = (uri, size) => (uri ? 'https://' + uri.replace('%%', size) : null);
+  // Адрес обложки приходит шаблоном «host/path/%%». Хост менялся (avatars.yandex.net → music-avatars.music.yandex.net),
+  // поле тоже может смениться: пробуем известные имена, схему не удваиваем.
+  const coverUriOf = (meta) => meta && (meta.coverUri || meta.ogImage || (meta.cover && meta.cover.uri) || null);
+  const coverUrl = (uri, size) => {
+    if (typeof uri !== 'string' || !uri) return null;
+    const url = uri.replace('%%', size);
+    return 'https://' + url.replace(/^(https?:)?\/\//, '');
+  };
 
   function artistsOf(meta) {
     return (meta.artists || []).map((a) => ({ id: a.id, name: a.name }));
@@ -64,16 +73,16 @@
       title: meta.title,
       version: meta.version || null,
       artists: artistsOf(meta),
-      cover: coverUrl(meta.coverUri, COVER_SIZE),
-      thumb: coverUrl(meta.coverUri, THUMB_SIZE),
+      cover: coverUrl(coverUriOf(meta), COVER_SIZE),
+      thumb: coverUrl(coverUriOf(meta), THUMB_SIZE),
       video: videoOf(meta),
       averageColor: meta.averageColor || null,
       durationSec: meta.durationMs ? meta.durationMs / 1000 : 0,
       explicit: Boolean(meta.contentWarning === 'explicit' || meta.explicit),
       hasSyncLyrics: Boolean(meta.hasSyncLyrics),
       hasLyrics: Boolean(meta.hasLyrics),
-      liked: likes ? likes.isTrackLiked(meta.id) : false,
-      disliked: likes ? likes.isTrackDisliked(meta.id) : false,
+      liked: likes && typeof likes.isTrackLiked === 'function' ? likes.isTrackLiked(meta.id) : false,
+      disliked: likes && typeof likes.isTrackDisliked === 'function' ? likes.isTrackDisliked(meta.id) : false,
     };
   }
 
@@ -90,7 +99,10 @@
       const item = entities[order[i]];
       const meta = item && item.entity.data && item.entity.data.meta;
       if (!meta || meta.isHiddenFromSonataQueue) continue;
-      items.push({ index: i, ...trackOf(meta, likes) });
+      // странный элемент очереди (реклама, подкаст без альбома) не должен ронять весь снимок
+      try {
+        items.push({ index: i, ...trackOf(meta, likes) });
+      } catch { /* пропускаем */ }
     }
     return { index, total: order.length, items };
   }
@@ -152,13 +164,14 @@
     volume: (v) => playback().setExponentVolume(Math.min(1, Math.max(0, finite(v)))),
     shuffle: () => playback().toggleShuffle(),
     repeat: () => playback().setRepeatMode(REPEAT_CYCLE[rootModel.sonataState.repeatMode] || 'none'),
-    playIndex: (i) => playback().setEntityByIndex(i),
+    playIndex: (i) => playback().setEntityByIndex(finite(i)),
     like: (id, albumId) => likeStore().toggleTrackLike(likeArgs(id, albumId)),
     async dislike(id, albumId) {
-      await likeStore().toggleTrackDislike(likeArgs(id, albumId));
+      const store = likeStore(); // трек успеет смениться за время ожидания — хранилище берём один раз
+      await store.toggleTrackDislike(likeArgs(id, albumId));
       // Как в самом приложении: дизлайк текущего трека переключает на следующий.
       const current = rootModel.sonataState.entityMeta;
-      if (likeStore().isTrackDisliked(id) && current && String(current.id) === String(id)) {
+      if (store.isTrackDisliked(id) && current && String(current.id) === String(id)) {
         await playback().moveForward();
       }
     },
@@ -439,6 +452,15 @@
   }
 
   function meterTick() {
+    try {
+      meterStep();
+    } catch (e) {
+      // граф закрыт или пересоздаётся: отцепляемся и пробуем снова на следующем замере, а не сыплем ошибками 60 раз в секунду
+      try { detachMeter(); } catch { /* уже отцеплен */ }
+    }
+  }
+
+  function meterStep() {
     if (!alive()) return;
     const playing = resolve() && rootModel.sonataState.status === 'playing';
     if (!playing) {
@@ -504,4 +526,6 @@
     },
   };
   window.__ymw = api;
+  // Адаптер мог встать заново (перезагрузка страницы): виджету нужно снова включить замер басов.
+  try { window.__ymwPush(JSON.stringify({ type: 'hello' })); } catch { /* привязки ещё нет */ }
 })();

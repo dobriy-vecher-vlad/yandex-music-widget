@@ -109,7 +109,7 @@ function activityFor(s) {
   const end = Math.round(start + (s.duration || t.durationSec || 0) * 1000);
   const activity = {
     type: ActivityType.LISTENING,
-    details: field(t.title + (t.version ? ` (${t.version})` : '')),
+    details: field((t.title || 'Без названия') + (t.version ? ` (${t.version})` : '')),
     state: field(t.artists.map((a) => a.name).join(', ')) || field('Неизвестный исполнитель'),
     // в протоколе RPC отметки времени — миллисекунды Unix; конец только если он позже начала
     timestamps: end > start ? { start, end } : { start },
