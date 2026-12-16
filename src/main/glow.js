@@ -12,6 +12,7 @@ let enabled = true;
 let playing = false;
 let trackKey = null;
 let level = 0.67;
+let colors = null; // цвета ореола текущего трека
 
 function create() {
   glowWin = new BrowserWindow({
@@ -70,8 +71,10 @@ function attach(widgetWin, { pinned, glow, glowLevel }) {
   setPinned(pinned);
   for (const event of ['move', 'resize', 'moved', 'resized']) widget.on(event, follow);
   for (const event of ['show', 'hide', 'minimize', 'restore']) widget.on(event, syncVisibility);
-  glowWin.webContents.once('did-finish-load', () => {
+  // и после перезагрузки страницы подложки (main перезагружает её, если она упала) — всё заново
+  glowWin.webContents.on('did-finish-load', () => {
     send('glow:level', level);
+    if (colors) send('glow:colors', colors);
     syncVisibility();
   });
 }
@@ -139,7 +142,8 @@ function onPlayerState(state) {
   const key = track ? track.id : null;
   if (!track || key === trackKey) return;
   trackKey = key;
-  send('glow:colors', accentColors(track.averageColor));
+  colors = accentColors(track.averageColor);
+  send('glow:colors', colors);
 }
 
 function onMeter(msg) {

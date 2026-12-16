@@ -17,6 +17,7 @@ const ActivityType = { LISTENING: 2 };
 
 let enabled = false;
 let socket = null;
+let connecting = null; // канал, который ещё подключается: второй параллельно не открываем
 let ready = false;
 let retryTimer = null;
 let updateTimer = null;
@@ -33,11 +34,15 @@ function encode(op, payload) {
 }
 
 function connect(index = 0) {
-  if (!enabled || !CLIENT_ID || socket) return;
+  if (!enabled || !CLIENT_ID || socket || connecting) return;
   if (index > 9) return scheduleRetry();
   const sock = net.createConnection(`\\\\?\\pipe\\discord-ipc-${index}`);
+  connecting = sock;
   let buffer = Buffer.alloc(0);
   sock.once('connect', () => {
+    if (connecting === sock) connecting = null;
+    // статус выключили, пока канал подключался
+    if (!enabled) return sock.destroy();
     socket = sock;
     sock.write(encode(OP.HANDSHAKE, { v: 1, client_id: CLIENT_ID }));
   });
@@ -55,7 +60,10 @@ function connect(index = 0) {
   });
   sock.on('error', () => {
     // канала с таким номером нет — пробуем следующий; Discord не запущен — повторим позже
-    if (socket !== sock) connect(index + 1);
+    if (socket === sock) return;
+    if (connecting !== sock) return;
+    connecting = null;
+    connect(index + 1);
   });
   sock.on('close', () => {
     if (socket !== sock) return;
@@ -168,6 +176,8 @@ function setEnabled(value) {
     connect(0);
   } else {
     clearTimeout(retryTimer);
+    connecting?.destroy();
+    connecting = null;
     if (socket) {
       send(null);
       socket.end();

@@ -1,13 +1,15 @@
 // Установленное приложение Яндекс Музыки: путь, процессы, перезапуск с отладочным портом,
-// чтение ресурсов из его app.asar (Electron читает файлы внутри .asar как обычную папку).
+// чтение ресурсов из его app.asar (asar.js — без удержания архива).
 const fs = require('fs');
 const path = require('path');
 const { execFile, spawn } = require('child_process');
+const asar = require('./asar');
 
 const INSTALL_DIR = path.join(process.env.LOCALAPPDATA, 'Programs', 'YandexMusic');
 const EXE_NAME = 'Яндекс Музыка.exe';
 const EXE_PATH = path.join(INSTALL_DIR, EXE_NAME);
-const ASAR_APP_DIR = path.join(INSTALL_DIR, 'resources', 'app.asar', 'app');
+const ASAR_PATH = path.join(INSTALL_DIR, 'resources', 'app.asar');
+const ASAR_APP_PREFIX = 'app/'; // ресурсы приложения лежат в папке app внутри архива
 
 function isInstalled() {
   return fs.existsSync(EXE_PATH);
@@ -15,7 +17,8 @@ function isInstalled() {
 
 function isRunning() {
   return new Promise((resolve) => {
-    execFile('tasklist', ['/FI', `IMAGENAME eq ${EXE_NAME}`, '/FO', 'CSV', '/NH'], { encoding: 'utf8' }, (err, out) => {
+    // Опрос идёт каждые 2 с: зависший tasklist (медленный WMI) не должен копиться в процессах виджета
+    execFile('tasklist', ['/FI', `IMAGENAME eq ${EXE_NAME}`, '/FO', 'CSV', '/NH'], { encoding: 'utf8', windowsHide: true, timeout: 5000 }, (err, out) => {
       // tasklist пишет в OEM-кодировке консоли, кириллица в имени может не совпасть — ищем любую строку с .exe
       resolve(!err && /\.exe"/i.test(out));
     });
@@ -36,7 +39,7 @@ function hasPortFlag(port) {
 
 function kill() {
   return new Promise((resolve) => {
-    execFile('taskkill', ['/IM', EXE_NAME, '/F'], () => resolve());
+    execFile('taskkill', ['/IM', EXE_NAME, '/F'], { windowsHide: true, timeout: 5000 }, () => resolve());
   });
 }
 
@@ -101,23 +104,38 @@ function patchShortcuts(port, enabled) {
   return changed;
 }
 
-function assetPath(relative) {
-  const resolved = path.normalize(path.join(ASAR_APP_DIR, relative));
-  if (!resolved.startsWith(ASAR_APP_DIR)) return null;
-  return resolved;
+// Файл ресурса Яндекс Музыки (путь внутри app.asar/app) или null. Архив не удерживаем открытым (asar.js),
+// иначе Яндекс Музыка не смогла бы обновиться, пока работает виджет.
+function readAsset(relative) {
+  const normalized = path.posix.normalize('/' + String(relative).replace(/\\/g, '/')).slice(1);
+  if (!normalized || normalized.startsWith('..')) return null;
+  try {
+    return asar.readFile(ASAR_PATH, ASAR_APP_PREFIX + normalized);
+  } catch {
+    return null; // архива нет или его как раз заменяет обновление
+  }
 }
 
-// Токены дизайн-системы берём прямо из CSS установленной версии приложения.
+// Токены дизайн-системы берём прямо из CSS установленной версии приложения. Кэш живёт до обновления
+// Яндекс Музыки: новая версия может принести новые токены.
+let tokens = { stamp: null, css: '' };
 function extractTokens() {
-  const cssDir = path.join(ASAR_APP_DIR, '_next', 'static', 'css');
+  const stamp = asar.stamp(ASAR_PATH);
+  if (stamp && stamp === tokens.stamp) return tokens.css;
+  const cssDir = ASAR_APP_PREFIX + '_next/static/css';
   const blocks = new Set();
   const tokenBlock = /(?:^|})\s*((?::root|\.ym-(?:dark|light)-theme|\.ym-font-music)\s*\{[^{}]*--ym-[^{}]*\})/g;
-  for (const file of fs.readdirSync(cssDir)) {
-    if (!file.endsWith('.css')) continue;
-    const css = fs.readFileSync(path.join(cssDir, file), 'utf8');
-    for (const m of css.matchAll(tokenBlock)) blocks.add(m[1]);
+  try {
+    for (const file of asar.list(ASAR_PATH, cssDir)) {
+      if (!file.endsWith('.css')) continue;
+      const css = asar.readFile(ASAR_PATH, `${cssDir}/${file}`)?.toString('utf8') || '';
+      for (const m of css.matchAll(tokenBlock)) blocks.add(m[1]);
+    }
+  } catch {
+    return tokens.css; // архив недоступен (идёт обновление) — отдаём прежние токены
   }
-  return [...blocks].join('\n');
+  tokens = { stamp, css: [...blocks].join('\n') };
+  return tokens.css;
 }
 
-module.exports = { EXE_PATH, isInstalled, isRunning, hasPortFlag, launch, relaunch, focus, patchShortcuts, assetPath, extractTokens };
+module.exports = { EXE_PATH, isInstalled, isRunning, hasPortFlag, launch, relaunch, focus, patchShortcuts, readAsset, extractTokens };

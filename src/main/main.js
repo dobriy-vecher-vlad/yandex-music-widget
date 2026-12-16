@@ -1,5 +1,4 @@
 const path = require('path');
-const fs = require('fs');
 const { app, BrowserWindow, Menu, Tray, globalShortcut, ipcMain, nativeImage, powerMonitor, protocol, screen } = require('electron');
 
 const ym = require('../ym/app');
@@ -45,7 +44,9 @@ app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
 // Папка настроек не зависит от productName: у установленной копии и у запуска из исходников она общая.
 app.setPath('userData', path.join(app.getPath('appData'), 'yandex-music-widget'));
 
-if (!app.requestSingleInstanceLock()) app.quit();
+// Второй копии виджета дальше идти нельзя: app.quit() до готовности не останавливает код ниже, и она
+// успевала создать окно, значок в трее и подключиться к Яндекс Музыке. Первая копия покажет себя сама.
+if (!app.requestSingleInstanceLock()) app.exit(0);
 const APP_ID = 'io.github.dobriy-vecher-vlad.yandex-music-widget'; // тот же appId, что в package.json → build
 app.setAppUserModelId(APP_ID);
 
@@ -84,18 +85,17 @@ function send(channel, payload) {
 
 // --- ресурсы Яндекс Музыки: ymw://ym/<путь внутри app.asar/app>, ymw://tokens/tokens.css ---
 function registerAssetProtocol() {
-  let tokensCss = null;
   protocol.handle('ymw', (request) => {
     const url = new URL(request.url);
     const headers = { 'Access-Control-Allow-Origin': '*' };
     if (url.host === 'tokens') {
-      tokensCss ??= ym.extractTokens();
-      return new Response(tokensCss, { headers: { ...headers, 'Content-Type': 'text/css' } });
+      return new Response(ym.extractTokens(), { headers: { ...headers, 'Content-Type': 'text/css' } });
     }
-    const file = url.host === 'ym' && ym.assetPath(decodeURIComponent(url.pathname));
-    if (!file || !fs.existsSync(file)) return new Response('not found', { status: 404 });
-    const type = MIME[path.extname(file)] || 'application/octet-stream';
-    return new Response(fs.readFileSync(file), { headers: { ...headers, 'Content-Type': type } });
+    const relative = url.host === 'ym' ? decodeURIComponent(url.pathname) : null;
+    const data = relative && ym.readAsset(relative);
+    if (!data) return new Response('not found', { status: 404 });
+    const type = MIME[path.extname(relative)] || 'application/octet-stream';
+    return new Response(data, { headers: { ...headers, 'Content-Type': type } });
   });
 }
 
@@ -168,8 +168,17 @@ function createWindow() {
   }
   // подложка, показанная заново, ложится поверх виджета — возвращаем виджет наверх
   for (const event of ['show', 'restore', 'focus']) win.on(event, () => setImmediate(restack));
-  // после сворачивания и скрытия перерисовываем окно целиком, чтобы не остаться пустым
-  for (const event of ['show', 'restore']) win.on(event, () => win.webContents.invalidate());
+  // После сворачивания и скрытия перерисовываем окно целиком, чтобы не остаться пустым. Одного invalidate
+  // мало: прозрачное окно могло вернуться без картинки, и на экране оставалось одно свечение. Поэтому, когда
+  // анимация разворачивания закончится, ещё и пересоздаём поверхность окна (forceRepaint).
+  let repaintTimer = null;
+  for (const event of ['show', 'restore']) {
+    win.on(event, () => {
+      win.webContents.invalidate();
+      clearTimeout(repaintTimer);
+      repaintTimer = setTimeout(() => { if (isShown()) forceRepaint(); }, 350);
+    });
+  }
   // щелчок по кнопке на панели задач разворачивает окно — заодно поднимаем его наверх
   win.on('restore', raise);
 }
@@ -214,6 +223,9 @@ async function heal(reason) {
     if (glowMinimized) problems.push('подложка свёрнута — Windows прячет вместе с ней и виджет');
     if (!isShown()) problems.push(win.isMinimized() ? 'виджет свёрнут' : 'Windows спрятала виджет');
     const info = win32.inspect(win, glowWin);
+    // Windows могла скрыть или свернуть окно сама (вместе со свёрнутым владельцем, Win+D), не сказав Electron
+    const hiddenByWindows = isShown() && (!info.visible || info.iconic);
+    if (hiddenByWindows) problems.push(info.iconic ? 'Windows свернула виджет без ведома Electron' : 'Windows скрыла виджет без ведома Electron');
     if (isShown() && info.cloaked) problems.push('окно спрятано DWM');
     if (isShown() && info.glowAbove) problems.push('подложка выше виджета');
     if (!glow.isInSync()) problems.push('подложка разошлась с виджетом по положению или видимости');
@@ -235,7 +247,7 @@ async function heal(reason) {
       glowWin.showInactive();
     }
     if (win.isMinimized()) win.restore();
-    if (!isShown() || info.cloaked || page !== 'visible') {
+    if (!isShown() || hiddenByWindows || info.cloaked || page !== 'visible') {
       win.hide();
       win.showInactive();
     }
@@ -441,11 +453,10 @@ function rebuildTrayMenu() {
     { label: 'Запускать вместе с Яндекс Музыкой', type: 'checkbox', visible: app.isPackaged,
       checked: settings.linked, click: (i) => setLinked(i.checked) },
     ...(update ? [update] : []),
-    // при связке виджет не выходит совсем, а ждёт следующего открытия Яндекс Музыки;
-    // выйти полностью — снять галочку «Запускать вместе с Яндекс Музыкой»
-    isLinked()
-      ? { label: 'Закрыть до запуска Яндекс Музыки', click: sleep }
-      : { label: 'Выход', click: () => { log('выход из меню трея'); app.quit(); } },
+    // При связке можно закрыть виджет до следующего открытия Яндекс Музыки (процесс ждёт её в фоне)
+    // или целиком — тогда он вернётся при следующем входе в Windows или запуске вручную.
+    ...(isLinked() ? [{ label: 'Закрыть до запуска Яндекс Музыки', click: sleep }] : []),
+    { label: isLinked() ? 'Закрыть целиком' : 'Выход', click: () => { log('выход из меню трея'); app.quit(); } },
   ]));
 }
 
@@ -464,12 +475,20 @@ function setStatus(next) {
   syncView();
 }
 
+// Проверка с tasklist может идти дольше интервала опроса — следующая не начинается, пока идёт прежняя.
+let refreshing = false;
 async function refreshStatus() {
-  if (bridge.connected) setStatus('connected');
-  else if (!ym.isInstalled()) setStatus('not-installed');
-  else if (await bridge.isPortOpen()) setStatus('connecting');
-  else setStatus((await ym.isRunning()) ? 'no-port' : 'not-running');
-  followYM();
+  if (refreshing) return;
+  refreshing = true;
+  try {
+    if (bridge.connected) setStatus('connected');
+    else if (!ym.isInstalled()) setStatus('not-installed');
+    else if (await bridge.isPortOpen()) setStatus('connecting');
+    else setStatus((await ym.isRunning()) ? 'no-port' : 'not-running');
+    followYM();
+  } finally {
+    refreshing = false;
+  }
 }
 
 // Связка: виджет появляется и прячется вслед за Яндекс Музыкой.
@@ -509,9 +528,15 @@ async function relaunchWithPort() {
   portCheckAt = Date.now();
   // в первые секунды порт ещё не открыт и у запущенной с ним Яндекс Музыки — смотрим на командную строку
   if (await ym.hasPortFlag(CDP_PORT)) return;
-  relaunchedAt = Date.now();
   log('Яндекс Музыка открыта без порта для виджета — перезапускаю её с портом');
-  ym.relaunch(CDP_PORT);
+  relaunchYM();
+}
+
+// Свой перезапуск Яндекс Музыки: на эти секунды она пропадает из процессов, и связка не должна
+// принять это за её закрытие и прятать виджет.
+function relaunchYM() {
+  relaunchedAt = Date.now();
+  return ym.relaunch(CDP_PORT);
 }
 
 // Включает или выключает связку: ярлыки Яндекс Музыки с портом и запуск виджета в фоне при входе в Windows.
@@ -613,7 +638,7 @@ function registerIpc() {
 
   ipcMain.handle('ym:act', (_e, name, args) => bridge.act(name, args));
   ipcMain.handle('lyrics:lookup', (_e, track) => (settings.lyricsOnline ? lrclib.lookup(track) : null));
-  ipcMain.handle('ym:relaunch', () => ym.relaunch(CDP_PORT));
+  ipcMain.handle('ym:relaunch', () => relaunchYM());
   ipcMain.handle('ym:launch', () => ym.launch(CDP_PORT));
   ipcMain.handle('ym:focus', () => ym.focus());
 

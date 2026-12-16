@@ -80,11 +80,18 @@ function currentPosition() {
 }
 
 // ---------- действия ----------
+// Кнопки меняют вид сразу, не дожидаясь плеера. Если команда не прошла, плеер не изменился и нового
+// снимка не пришлёт — возвращаем вид по последнему настоящему состоянию, иначе, например, на кнопке
+// осталась бы «пауза», хотя ничего не играет.
 async function act(name, ...args) {
   try {
     return await window.widget.act(name, ...args);
   } catch (e) {
     console.warn(name, e);
+    if (rawState && name !== 'lyrics') {
+      renderedQueueKey = ''; // и сердечко в строке очереди, переключённое прямо в DOM
+      applyState(rawState);
+    }
     return null;
   }
 }
@@ -98,18 +105,20 @@ const actions = {
   },
   next: () => skipNext(),
   prev: () => act('prev'),
+  // Отметку меняем в копии трека: снимок от плеера (rawState) остаётся нетронутым, и по нему act()
+  // вернёт прежний вид, если команда не пройдёт.
   like: () => {
     if (!state?.track) return;
-    state.track.liked = !state.track.liked;
-    if (state.track.liked) state.track.disliked = false;
+    const liked = !state.track.liked;
+    state = { ...state, track: { ...state.track, liked, disliked: liked ? false : state.track.disliked } };
     renderLike();
     act('like', state.track.id, state.track.albumId);
   },
   // Как в приложении: «не нравится» у текущего трека помечает его и сразу переключает на следующий.
   dislike: () => {
     if (!state?.track) return;
-    state.track.disliked = !state.track.disliked;
-    if (state.track.disliked) state.track.liked = false;
+    const disliked = !state.track.disliked;
+    state = { ...state, track: { ...state.track, disliked, liked: disliked ? false : state.track.liked } };
     renderLike();
     act('dislike', state.track.id, state.track.albumId);
   },

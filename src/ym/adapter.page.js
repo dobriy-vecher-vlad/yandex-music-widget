@@ -2,7 +2,7 @@
 // внутреннее устройство приложения: при обновлении Яндекс Музыки правки — только здесь.
 // Наружу отдаёт снимки состояния через binding __ymwPush и принимает команды через __ymw.act().
 (() => {
-  const VERSION = 23;
+  const VERSION = 24;
   // Скрипт попадает во все фреймы страницы (капча, паспорт и т. п.): работать должен только главный.
   if (window.top !== window) return;
   if (window.__ymw && window.__ymw.version === VERSION) return;
@@ -14,6 +14,7 @@
 
   let rootModel = null;
   let playbackController = null;
+  let player = null; // фасад воспроизведения из того же контекста: им пользуется кнопка плеера самой Яндекс Музыки
 
   // Корневая MobX-модель и контроллер воспроизведения лежат в value React-контекстов
   // над любым элементом приложения; поднимаемся по fiber-дереву, пока не найдём.
@@ -36,16 +37,38 @@
     if (!playbackController) {
       const ctx = findContextValue((v) => 'playbackController' in v);
       playbackController = ctx && ctx.playbackController;
+      player = ctx && typeof ctx.togglePause === 'function' ? ctx : null;
     }
     return Boolean(rootModel && playbackController);
   }
 
-  // До первого запуска трека после старта приложения активного воспроизведения нет.
-  const playback = () => playbackController.activePlayback.value;
+  // activePlayback появляется только после первого запуска трека в этой сессии Яндекс Музыки. До того
+  // последний трек уже показан (восстановлен), но лежит в основном воспроизведении (MAIN) — читаем его.
+  function playback() {
+    const active = playbackController.activePlayback.value;
+    if (active) return active;
+    try {
+      return playbackController.getPlayback();
+    } catch {
+      return null; // основное воспроизведение ещё не создано
+    }
+  }
+  // Команды — через фасад, как кнопки плеера самой Яндекс Музыки: он ведёт их в основное воспроизведение,
+  // даже если его ещё ни разу не запускали, и не мешает рекламе. Нет фасада — прямо в воспроизведение.
+  function control() {
+    const target = player || playback();
+    if (!target) throw new Error('Плеер Яндекс Музыки ещё не готов');
+    return target;
+  }
   const queueState = () => playback().state.queueState;
   const likeStore = () => {
     const current = playback() && queueState().currentEntity.value;
     return current && current.entity.likeStore;
+  };
+  const requireLikeStore = () => {
+    const store = likeStore();
+    if (!store) throw new Error('Трек ещё не загружен в плеер');
+    return store;
   };
 
   // Адрес обложки приходит шаблоном «host/path/%%». Хост менялся (avatars.yandex.net → music-avatars.music.yandex.net),
@@ -157,22 +180,22 @@
   const REPEAT_CYCLE = { none: 'context', context: 'one', one: 'none' };
 
   const actions = {
-    toggle: () => playback().togglePause(),
-    next: () => playback().moveForward(),
-    prev: () => playback().moveBackward(),
-    seek: (sec) => playback().setProgress(finite(sec)),
-    volume: (v) => playback().setExponentVolume(Math.min(1, Math.max(0, finite(v)))),
-    shuffle: () => playback().toggleShuffle(),
-    repeat: () => playback().setRepeatMode(REPEAT_CYCLE[rootModel.sonataState.repeatMode] || 'none'),
-    playIndex: (i) => playback().setEntityByIndex(finite(i)),
-    like: (id, albumId) => likeStore().toggleTrackLike(likeArgs(id, albumId)),
+    toggle: () => control().togglePause(),
+    next: () => control().moveForward(),
+    prev: () => control().moveBackward(),
+    seek: (sec) => control().setProgress(finite(sec)),
+    volume: (v) => control().setExponentVolume(Math.min(1, Math.max(0, finite(v)))),
+    shuffle: () => control().toggleShuffle(),
+    repeat: () => control().setRepeatMode(REPEAT_CYCLE[rootModel.sonataState.repeatMode] || 'none'),
+    playIndex: (i) => control().setEntityByIndex(finite(i)),
+    like: (id, albumId) => requireLikeStore().toggleTrackLike(likeArgs(id, albumId)),
     async dislike(id, albumId) {
-      const store = likeStore(); // трек успеет смениться за время ожидания — хранилище берём один раз
+      const store = requireLikeStore(); // трек успеет смениться за время ожидания — хранилище берём один раз
       await store.toggleTrackDislike(likeArgs(id, albumId));
       // Как в самом приложении: дизлайк текущего трека переключает на следующий.
       const current = rootModel.sonataState.entityMeta;
       if (store.isTrackDisliked(id) && current && String(current.id) === String(id)) {
-        await playback().moveForward();
+        await control().moveForward();
       }
     },
     async lyrics(id) {
@@ -206,7 +229,7 @@
     try {
       state = snapshot();
     } catch (e) {
-      rootModel = playbackController = null;
+      rootModel = playbackController = player = null;
       state = { ready: false, error: String(e && e.message) };
     }
     const { position, ...rest } = state;

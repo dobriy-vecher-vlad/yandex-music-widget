@@ -110,7 +110,37 @@
   !macro customUnInstall
     ${ifNot} ${isUpdated}
       DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APP_ID}"
+      !insertmacro ymwUnpatchShortcuts
     ${endIf}
+  !macroend
+
+  ; Виджет дописывает в ярлыки Яндекс Музыки свой отладочный порт (patchShortcuts в src/ym/app.js).
+  ; Без виджета порт не нужен — убираем его, иначе Яндекс Музыка так и запускалась бы с ним.
+  ; Скрипт пишем во временный файл построчно: строка NSIS ограничена по длине, а файл — нет.
+  !macro ymwUnpatchShortcuts
+    Push $0
+    InitPluginsDir
+    FileOpen $0 "$PLUGINSDIR\ymw-unpatch.ps1" w
+    ${If} $0 != ""
+      FileWrite $0 `$$dirs = @("$$env:APPDATA\Microsoft\Windows\Start Menu\Programs", "$$env:APPDATA\Microsoft\Internet Explorer\Quick Launch", [Environment]::GetFolderPath('Desktop'))$\r$\n`
+      FileWrite $0 `$$shell = New-Object -ComObject WScript.Shell$\r$\n`
+      FileWrite $0 `foreach ($$dir in $$dirs) {$\r$\n`
+      FileWrite $0 `  if (-not (Test-Path -LiteralPath $$dir)) { continue }$\r$\n`
+      FileWrite $0 `  Get-ChildItem -LiteralPath $$dir -Filter *.lnk -Recurse -Depth 3 -ErrorAction SilentlyContinue | ForEach-Object {$\r$\n`
+      FileWrite $0 `    try {$\r$\n`
+      FileWrite $0 `      $$link = $$shell.CreateShortcut($$_.FullName)$\r$\n`
+      FileWrite $0 `      if ($$link.TargetPath -like '*\Programs\YandexMusic\*' -and $$link.Arguments -match '--remote-debugging-port=') {$\r$\n`
+      FileWrite $0 `        $$link.Arguments = (($$link.Arguments -split '\s+') | Where-Object { $$_ -and $$_ -notmatch '^--remote-debugging-port=' }) -join ' '$\r$\n`
+      FileWrite $0 `        $$link.Save()$\r$\n`
+      FileWrite $0 `      }$\r$\n`
+      FileWrite $0 `    } catch {}$\r$\n`
+      FileWrite $0 `  }$\r$\n`
+      FileWrite $0 `}$\r$\n`
+      FileClose $0
+      nsExec::Exec 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\ymw-unpatch.ps1"'
+      Pop $0
+    ${EndIf}
+    Pop $0
   !macroend
 
 !endif
