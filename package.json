@@ -73,7 +73,8 @@
         "provider": "github",
         "owner": "dobriy-vecher-vlad",
         "repo": "yandex-music-widget",
-        "releaseType": "release"
+        "releaseType": "release",
+        "vPrefixedTagName": false
       }
     ]
   },
