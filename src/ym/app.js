@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const { execFile, spawn } = require('child_process');
 const asar = require('./asar');
+const win32 = require('../main/win32');
 
 const INSTALL_DIR = path.join(process.env.LOCALAPPDATA, 'Programs', 'YandexMusic');
 const EXE_NAME = 'Яндекс Музыка.exe';
@@ -15,12 +16,20 @@ function isInstalled() {
   return fs.existsSync(EXE_PATH);
 }
 
-function isRunning() {
+// true, false или null — узнать не удалось. Сбой опроса нельзя принимать за «закрыта»: следующий удачный
+// опрос выглядел бы как новый запуск, и виджет перезапустил бы Яндекс Музыку посреди трека.
+// Спрашиваем Windows напрямую: опрос идёт каждые 2 с, и запускать на каждый отдельный процесс дорого.
+async function isRunning() {
+  const known = win32.isProcessRunning(EXE_NAME);
+  return known === null ? isRunningByTasklist() : known;
+}
+
+// запасной путь, если koffi не загрузился
+function isRunningByTasklist() {
   return new Promise((resolve) => {
-    // Опрос идёт каждые 2 с: зависший tasklist (медленный WMI) не должен копиться в процессах виджета
     execFile('tasklist', ['/FI', `IMAGENAME eq ${EXE_NAME}`, '/FO', 'CSV', '/NH'], { encoding: 'utf8', windowsHide: true, timeout: 5000 }, (err, out) => {
       // tasklist пишет в OEM-кодировке консоли, кириллица в имени может не совпасть — ищем любую строку с .exe
-      resolve(!err && /\.exe"/i.test(out));
+      resolve(err ? null : /\.exe"/i.test(out));
     });
   });
 }
@@ -31,8 +40,9 @@ function hasPortFlag(port) {
   const script = `(Get-CimInstance Win32_Process -Filter "Name='${EXE_NAME}'").CommandLine -join "\\n"`;
   return new Promise((resolve) => {
     execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8', windowsHide: true, timeout: 8000 }, (err, out) => {
-      // не смогли спросить (медленный WMI, таймаут) — считаем, что порт есть: лучше не трогать работающую Яндекс Музыку
-      resolve(err ? true : out.includes(`--remote-debugging-port=${port}`));
+      // не смогли спросить (медленный WMI, таймаут, процесс уже закрылся) — считаем, что порт есть: лучше
+      // не трогать работающую Яндекс Музыку
+      resolve(err || !out.trim() ? true : out.includes(`--remote-debugging-port=${port}`));
     });
   });
 }
@@ -45,6 +55,8 @@ function kill() {
 
 // Порт слушает только 127.0.0.1. --remote-allow-origins не передаём, поэтому веб-страницы
 // из браузера к нему подключиться не смогут — только локальные процессы.
+// Если Яндекс Музыка уже открыта, второй запуск просто разворачивает её окно (single instance).
+// Порт передаём и тогда: вдруг её как раз закрыли — иначе она открылась бы без порта.
 function launch(port) {
   const child = spawn(EXE_PATH, [`--remote-debugging-port=${port}`], { detached: true, stdio: 'ignore' });
   child.on('error', () => {}); // exe занят обновлением или удалён — не роняем виджет
@@ -53,15 +65,8 @@ function launch(port) {
 
 async function relaunch(port) {
   await kill();
-  for (let i = 0; i < 20 && (await isRunning()); i++) await new Promise((r) => setTimeout(r, 150));
+  for (let i = 0; i < 20 && (await isRunning()) !== false; i++) await new Promise((r) => setTimeout(r, 150));
   launch(port);
-}
-
-// Обычный запуск exe второй раз просто разворачивает уже открытое окно (single instance).
-function focus() {
-  const child = spawn(EXE_PATH, [], { detached: true, stdio: 'ignore' });
-  child.on('error', () => {});
-  child.unref();
 }
 
 // --- ярлыки Яндекс Музыки ---
@@ -69,18 +74,32 @@ function focus() {
 // была доступна виджету, в ярлыки дописываем отладочный порт. Цель ярлыка не меняем — закреп на панели
 // задач остаётся тем же значком, что и окно приложения. Обновление Яндекс Музыки может пересоздать
 // ярлыки, поэтому виджет проверяет их при каждом запуске.
-const shortcutDirs = (app) => [
-  path.join(process.env.APPDATA, 'Microsoft', 'Windows', 'Start Menu', 'Programs'),
-  path.join(process.env.APPDATA, 'Microsoft', 'Internet Explorer', 'Quick Launch'), // и закрепы панели задач
-  app.getPath('desktop'),
+// Рабочий стол при включении смотрим без вложенных папок: там бывают целые проекты, и обход тормозил
+// запуск. Убираем порт отовсюду: прежние версии дописывали его и в папках рабочего стола.
+const shortcutDirs = (app, enabled) => [
+  [path.join(process.env.APPDATA, 'Microsoft', 'Windows', 'Start Menu', 'Programs'), 3],
+  [path.join(process.env.APPDATA, 'Microsoft', 'Internet Explorer', 'Quick Launch'), 3], // и закрепы панели задач
+  [app.getPath('desktop'), enabled ? 0 : 3],
 ];
 
-function findShortcuts(dir, depth = 0, out = []) {
+// Разбор ярлыка через оболочку Windows занимает миллисекунды, поэтому сначала ищем папку Яндекс Музыки
+// прямо в файле: путь лежит в нём в ANSI или UTF-16.
+const TARGET_MARKS = [Buffer.from('YandexMusic', 'latin1'), Buffer.from('YandexMusic', 'utf16le')];
+function mentionsYM(file) {
+  try {
+    const data = fs.readFileSync(file);
+    return TARGET_MARKS.some((mark) => data.includes(mark));
+  } catch {
+    return false;
+  }
+}
+
+function findShortcuts(dir, maxDepth, depth = 0, out = []) {
   let entries = [];
   try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return out; }
   for (const e of entries) {
     const full = path.join(dir, e.name);
-    if (e.isDirectory() && depth < 3) findShortcuts(full, depth + 1, out);
+    if (e.isDirectory() && depth < maxDepth) findShortcuts(full, maxDepth, depth + 1, out);
     else if (e.isFile() && e.name.toLowerCase().endsWith('.lnk')) out.push(full);
   }
   return out;
@@ -91,7 +110,8 @@ function patchShortcuts(port, enabled) {
   const { app, shell } = require('electron');
   const flag = `--remote-debugging-port=${port}`;
   const changed = [];
-  for (const file of [...new Set(shortcutDirs(app).flatMap((d) => findShortcuts(d)))]) {
+  for (const file of new Set(shortcutDirs(app, enabled).flatMap(([dir, depth]) => findShortcuts(dir, depth)))) {
+    if (!mentionsYM(file)) continue;
     let link;
     try { link = shell.readShortcutLink(file); } catch { continue; }
     if (path.normalize(link.target || '').toLowerCase() !== EXE_PATH.toLowerCase()) continue;
@@ -138,4 +158,7 @@ function extractTokens() {
   return tokens.css;
 }
 
-module.exports = { EXE_PATH, isInstalled, isRunning, hasPortFlag, launch, relaunch, focus, patchShortcuts, readAsset, extractTokens };
+// Метка установленной версии ресурсов: изменилась — страницы виджета пора перечитать.
+const assetsStamp = () => asar.stamp(ASAR_PATH);
+
+module.exports = { isInstalled, isRunning, hasPortFlag, launch, relaunch, patchShortcuts, readAsset, extractTokens, assetsStamp };

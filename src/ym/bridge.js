@@ -2,9 +2,12 @@
 // Находит страницу приложения, внедряет adapter.page.js и транслирует его события.
 const fs = require('fs');
 const path = require('path');
+const { createHash } = require('crypto');
 const { EventEmitter } = require('events');
 
-const ADAPTER_SOURCE = fs.readFileSync(path.join(__dirname, 'adapter.page.js'), 'utf8');
+// Версия адаптера — отпечаток его кода: изменённый адаптер всегда заменяет на странице прежний.
+const ADAPTER_CODE = fs.readFileSync(path.join(__dirname, 'adapter.page.js'), 'utf8');
+const ADAPTER_SOURCE = ADAPTER_CODE.replace('__ADAPTER_VERSION__', createHash('sha1').update(ADAPTER_CODE).digest('hex'));
 const BINDING = '__ymwPush';
 const RECONNECT_MS = 2000;
 const PING_MS = 3000; // адаптер считает виджет закрытым, если пинга нет 10 с
@@ -101,7 +104,11 @@ class Bridge extends EventEmitter {
     clearInterval(this.pingTimer);
     const ws = this.ws;
     let lastPong = Date.now();
+    let lastTick = Date.now();
     this.pingTimer = setInterval(() => {
+      // компьютер спал: таймер стоял, и молчание соединения ничего не значит
+      if (Date.now() - lastTick > PING_MS * 2) lastPong = Date.now();
+      lastTick = Date.now();
       if (Date.now() - lastPong > PONG_TIMEOUT_MS) {
         this.emit('log', 'нет ответа на пинг — соединение потеряно');
         this.drop(ws);

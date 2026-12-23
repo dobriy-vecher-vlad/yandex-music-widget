@@ -2,7 +2,7 @@
 // внутреннее устройство приложения: при обновлении Яндекс Музыки правки — только здесь.
 // Наружу отдаёт снимки состояния через binding __ymwPush и принимает команды через __ymw.act().
 (() => {
-  const VERSION = 24;
+  const VERSION = '__ADAPTER_VERSION__'; // подставляет bridge.js
   // Скрипт попадает во все фреймы страницы (капча, паспорт и т. п.): работать должен только главный.
   if (window.top !== window) return;
   if (window.__ymw && window.__ymw.version === VERSION) return;
@@ -87,6 +87,10 @@
   // Видеообложка, как в мобильном приложении: вертикальное mp4 9:16 по кругу; есть не у всех треков.
   const videoOf = (meta) => (meta && typeof meta.backgroundVideoUri === 'string' && /^https:\/\//.test(meta.backgroundVideoUri) ? meta.backgroundVideoUri : null);
 
+  // Данные трека приходят в двух видах: у текущего — с полями приложения (hasSyncLyrics, averageColor),
+  // у остальных в очереди — как их отдал сервер (lyricsInfo, derivedColors).
+  const lyricsFlag = (own, info, name) => Boolean(own === undefined || own === null ? info && info[name] : own);
+
   function trackOf(meta, likes) {
     const albumId = meta.albumId || (meta.albums && meta.albums[0] && meta.albums[0].id) || null;
     return {
@@ -99,11 +103,11 @@
       cover: coverUrl(coverUriOf(meta), COVER_SIZE),
       thumb: coverUrl(coverUriOf(meta), THUMB_SIZE),
       video: videoOf(meta),
-      averageColor: meta.averageColor || null,
+      averageColor: meta.averageColor || (meta.derivedColors && meta.derivedColors.average) || null,
       durationSec: meta.durationMs ? meta.durationMs / 1000 : 0,
       explicit: Boolean(meta.contentWarning === 'explicit' || meta.explicit),
-      hasSyncLyrics: Boolean(meta.hasSyncLyrics),
-      hasLyrics: Boolean(meta.hasLyrics),
+      hasSyncLyrics: lyricsFlag(meta.hasSyncLyrics, meta.lyricsInfo, 'hasAvailableSyncLyrics'),
+      hasLyrics: lyricsFlag(meta.hasLyrics, meta.lyricsInfo, 'hasAvailableTextLyrics'),
       liked: likes && typeof likes.isTrackLiked === 'function' ? likes.isTrackLiked(meta.id) : false,
       disliked: likes && typeof likes.isTrackDisliked === 'function' ? likes.isTrackDisliked(meta.id) : false,
     };
@@ -198,10 +202,10 @@
         await control().moveForward();
       }
     },
-    async lyrics(id) {
+    lyrics: (id) => lyricsInTurn(id, async () => {
       const model = rootModel.fullscreenPlayer.syncLyrics;
       if (String(model.currentTrackId) !== String(id) || !model.isResolved) await model.getData(id);
-      if (!model.isResolved || String(model.currentTrackId) !== String(id)) return null;
+      if (!model.isResolved || String(model.currentTrackId) !== String(id)) return lyricsFailed();
       return {
         source: 'yandex',
         synced: true,
@@ -209,8 +213,86 @@
         lines: (model.lines || []).map((l) => ({ text: l.text, from: l.fromSec, to: l.toSec })),
         writers: model.writers ? [...model.writers] : [],
       };
+    }),
+    // Обычный текст без синхронизации — та же модель, что у страницы трека в приложении.
+    lyricsText: (id) => lyricsInTurn(id, async () => {
+      const model = rootModel.trackLyrics;
+      // при быстром переключении ещё грузится текст прежнего трека, и новый запрос модель бы пропустила
+      for (let i = 0; i < 50 && model.isLoading; i++) await new Promise((r) => setTimeout(r, 100));
+      if (String(model.currentTrackId) !== String(id) || !model.isResolved) await model.getLyrics(id);
+      // неудача (нет подписки, нет сети) показала бы уведомление об ошибке в самом приложении
+      if (model.hasError) model.resetShouldShowError();
+      if (!model.isResolved || String(model.currentTrackId) !== String(id)) return lyricsFailed();
+      if (!model.lyrics) return null;
+      return {
+        source: 'yandex',
+        synced: false,
+        lines: model.lyrics.split(/\r?\n/).map((text) => ({ text: text.trim() })),
+        writers: model.writers ? [...model.writers] : [],
+      };
+    }),
+    // Страница альбома или исполнителя (kind: album | artist) в самом приложении. Только через его роутер:
+    // обычный переход по адресу перезагрузил бы страницу и оборвал музыку. Номер в настольной версии
+    // передаётся параметром: /album?albumId=1, а не /album/1, как на сайте.
+    open(kind, id) {
+      if (!['album', 'artist'].includes(kind) || !/^\d+$/.test(id)) throw new Error(`Неизвестная страница: ${kind} ${id}`);
+      const router = window.next && window.next.router;
+      if (!router || typeof router.push !== 'function') throw new Error('Роутер Яндекс Музыки недоступен');
+      const full = rootModel.fullscreenPlayer;
+      if (full.isOpened && typeof full.close === 'function') full.close();
+      router.push(`/${kind}?${kind}Id=${id}`);
     },
+    playlists: () => playlistsInTurn(async () => (await loadPlaylists()).map((p) => ({ kind: p.kind, title: p.title || 'Без названия' }))),
+    addToPlaylist: (kind, id, albumId) => playlistsInTurn(async () => {
+      // как в приложении: новый трек встаёт первым
+      const diff = JSON.stringify([{ op: 'insert', at: 0, tracks: [{ id: String(id), ...(albumId ? { albumId } : {}) }] }]);
+      // плейлист успели изменить в другом месте — перечитываем его версию и пробуем ещё раз
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const playlist = (await loadPlaylists()).find((p) => p.kind === kind);
+        if (!playlist) throw new Error('Плейлист не найден');
+        const result = await playlist.changePlaylist(diff);
+        if (result === 'ok') return true;
+        if (result !== 'reload') break;
+      }
+      throw new Error('Яндекс Музыка не добавила трек в плейлист');
+    }),
   };
+
+  // Выполняет задачи строго по одной.
+  function queue() {
+    let turn = Promise.resolve();
+    return (task) => (turn = turn.then(task, task));
+  }
+
+  // Модель текста в приложении одна на все треки. При быстром переключении ответы на два запроса сразу
+  // перепутались бы, и текст нового трека терялся, — поэтому спрашиваем по очереди, а треки, которые
+  // успели пролистать, пропускаем.
+  const lyricsQueue = queue();
+  let lyricsWanted = null;
+  function lyricsInTurn(id, task) {
+    lyricsWanted = id;
+    return lyricsQueue(() => (lyricsWanted === id ? task() : null));
+  }
+
+  // Обновление списка пересоздаёт плейлисты: посреди добавления оно выглядело бы как неудача.
+  const playlistsInTurn = queue();
+
+  // Без подписки текст не отдают никогда — его просто нет; с подпиской это сбой, и виджет предложит повторить.
+  function lyricsFailed() {
+    if (rootModel.user.hasPlus) throw new Error('Яндекс Музыка не отдала текст');
+    return null;
+  }
+
+  // Свои плейлисты, в которые можно добавлять, — из модели меню «Добавить в плейлист». Список каждый раз
+  // читаем заново: в нём версии плейлистов, а по устаревшей версии сервер изменение не примет.
+  async function loadPlaylists() {
+    const model = rootModel.contextMenuAddTracksToPlaylist;
+    await model.loadPlaylistsWithoutTracks();
+    // меню самого приложения уже загружало список — дожидаемся его
+    for (let i = 0; i < 30 && model.playlistsLoadingState.isLoading; i++) await new Promise((r) => setTimeout(r, 100));
+    if (!model.playlistsLoadingState.isResolved) throw new Error('Не удалось загрузить плейлисты');
+    return model.playlistsWithoutTracks.filter((p) => p.canUserChange);
+  }
 
   // Полный снимок шлём при любом изменении, кроме позиции; позицию — раз в секунду,
   // либо сразу при перемотке. Виджет сам интерполирует её между тиками.
@@ -300,9 +382,13 @@
   const nodeConnect = AudioNode.prototype.connect;
   const nodeDisconnect = AudioNode.prototype.disconnect;
   const hooks = new Map(); // граф → { el, an, gain, ctx }
+  // Графы, которые не подошли: пробуем снова раз в 5 с, а не на каждом замере, — иначе 60 раз в секунду
+  // создавали бы лишние узлы.
+  const refused = new WeakMap(); // граф → когда можно пробовать снова
+  const REFUSED_MS = 5000;
 
   function hookGraph(g) {
-    if (hooks.has(g)) return;
+    if (hooks.has(g) || performance.now() < (refused.get(g) || 0)) return;
     const el = g.audioElement || (g.sourceNode && g.sourceNode.mediaElement);
     const an = g.analyserNode;
     const ctx = g.context;
@@ -316,6 +402,7 @@
     } catch (e) {
       // анализатор не выводит звук напрямую — граф устроен иначе, чем мы ждём; ничего не трогаем
       nodeDisconnect.call(gain);
+      refused.set(g, performance.now() + REFUSED_MS);
       return;
     }
     nodeConnect.call(an, gain);

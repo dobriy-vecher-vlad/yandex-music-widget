@@ -28,6 +28,23 @@ try {
   } catch {
     // без dwmapi просто не узнаем, спрятал ли окно DWM
   }
+  try {
+    const kernel32 = koffi.load('kernel32.dll');
+    const ENTRY = koffi.struct('PROCESSENTRY32W', {
+      dwSize: 'uint32_t', cntUsage: 'uint32_t', th32ProcessID: 'uint32_t', th32DefaultHeapID: 'uintptr_t',
+      th32ModuleID: 'uint32_t', cntThreads: 'uint32_t', th32ParentProcessID: 'uint32_t', pcPriClassBase: 'int32_t',
+      dwFlags: 'uint32_t', szExeFile: koffi.array('char16_t', 260, 'String'),
+    });
+    api.processes = {
+      entrySize: koffi.sizeof(ENTRY),
+      snapshot: kernel32.func('intptr_t __stdcall CreateToolhelp32Snapshot(uint32_t flags, uint32_t pid)'),
+      first: kernel32.func('bool __stdcall Process32FirstW(intptr_t snapshot, _Inout_ PROCESSENTRY32W *entry)'),
+      next: kernel32.func('bool __stdcall Process32NextW(intptr_t snapshot, _Inout_ PROCESSENTRY32W *entry)'),
+      close: kernel32.func('bool __stdcall CloseHandle(intptr_t handle)'),
+    };
+  } catch {
+    // без списка процессов ym/app.js спросит tasklist
+  }
 } catch (e) {
   console.warn('win32: koffi недоступен —', e.message);
 }
@@ -39,7 +56,8 @@ const GW_HWNDNEXT = 2; // окно, лежащее ниже в z-порядке
 const GW_HWNDPREV = 3; // окно, лежащее выше в z-порядке
 const GWL_STYLE = -16, GWL_EXSTYLE = -20;
 const WS_POPUP = 0x80000000, WS_CAPTION = 0xc00000;
-const WS_EX_TOOLWINDOW = 0x80, WS_EX_NOACTIVATE = 0x8000000;
+const WS_EX_TOPMOST = 0x8, WS_EX_TOOLWINDOW = 0x80, WS_EX_NOACTIVATE = 0x8000000;
+const TH32CS_SNAPPROCESS = 0x2;
 const DWMWA_CLOAKED = 14;
 const RDW_INVALIDATE = 0x1, RDW_ERASE = 0x4, RDW_ALLCHILDREN = 0x80, RDW_UPDATENOW = 0x100, RDW_FRAME = 0x400;
 const INSET = 14; // точки проверки отступают от краёв: углы виджета скруглены и прозрачны
@@ -50,6 +68,25 @@ const handleOf = (win) => {
 };
 
 const available = () => Boolean(api);
+
+// Запущен ли процесс с таким именем exe. null — узнать не удалось: это не то же самое, что «не запущен».
+function isProcessRunning(exeName) {
+  if (!api?.processes) return null;
+  const { entrySize, snapshot, first, next, close } = api.processes;
+  const handle = Number(snapshot(TH32CS_SNAPPROCESS, 0));
+  if (handle === -1 || !handle) return null;
+  try {
+    const wanted = exeName.toLowerCase();
+    const entry = { dwSize: entrySize, cntUsage: 0, th32ProcessID: 0, th32DefaultHeapID: 0, th32ModuleID: 0, cntThreads: 0, th32ParentProcessID: 0, pcPriClassBase: 0, dwFlags: 0, szExeFile: '' };
+    if (!first(handle, entry)) return null;
+    do {
+      if (entry.szExeFile.toLowerCase() === wanted) return true;
+    } while (next(handle, entry));
+    return false;
+  } finally {
+    close(handle);
+  }
+}
 
 // Окна оболочки Windows, которые ненадолго ложатся поверх всего: «Пуск», поиск, уведомления,
 // Alt+Tab, скрытые значки трея, всплывающие меню и подсказки. Подниматься над ними незачем —
@@ -116,6 +153,8 @@ const isCloaked = (hwnd) => {
 // контекстные меню. Windows часто не создаёт их заново, а показывает прежние на старом месте в
 // z-порядке — ниже виджета, который с тех пор поднимался. Такие окна поднимаем над виджетом: они
 // закрываются сами, а виджет поверх меню только мешает. Полноэкранные (оверлеи игр) не трогаем.
+// Только окна, которые и так держатся «поверх всех»: остальные (плавающие панели программ) наш
+// подъём сделал бы такими навсегда.
 function liftPopupsAbove(win, ownWindows) {
   if (!api) return 0;
   const own = new Set(ownWindows.filter(Boolean).map(handleOf));
@@ -130,6 +169,7 @@ function liftPopupsAbove(win, ownWindows) {
     const w = rect.right - rect.left, h = rect.bottom - rect.top;
     const overlaps = rect.left < b.x + b.width && rect.right > b.x && rect.top < b.y + b.height && rect.bottom > b.y;
     if (!overlaps || w * h >= big || w <= 4 || h <= 4) continue;
+    if (!(Number(api.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)) & WS_EX_TOPMOST)) continue;
     if (isOwn(hwnd, own) || !isTransient(hwnd) || isCloaked(hwnd)) continue;
     api.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
     lifted++;
@@ -210,4 +250,4 @@ function redraw(win) {
   return api.RedrawWindow(handleOf(win), 0, 0, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_FRAME);
 }
 
-module.exports = { available, coveringWindow, liftPopupsAbove, bringToTop, describe, inspect, placeBelow, redraw };
+module.exports = { available, isProcessRunning, coveringWindow, liftPopupsAbove, bringToTop, describe, inspect, placeBelow, redraw };

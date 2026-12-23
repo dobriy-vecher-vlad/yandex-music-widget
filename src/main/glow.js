@@ -3,6 +3,7 @@
 // Подложка не принимает ни кликов, ни фокуса и повторяет каждое перемещение виджета.
 const path = require('path');
 const { BrowserWindow } = require('electron');
+const { near } = require('./geometry');
 
 const MARGIN = 90; // должен совпадать с --margin в glow.css
 
@@ -78,6 +79,7 @@ function attach(widgetWin, { pinned, glow, glowLevel }) {
     syncVisibility();
   });
 }
+
 
 function setPinned(pinned) {
   if (glowWin) glowWin.setAlwaysOnTop(pinned, 'floating');
@@ -158,7 +160,7 @@ function isInSync() {
   const g = glowWin.getBounds();
   const shown = widget.isVisible() && !widget.isMinimized();
   return shown === glowWin.isVisible()
-    && (!shown || (g.x === b.x - MARGIN && g.y === b.y - MARGIN && g.width === b.width + 2 * MARGIN && g.height === b.height + 2 * MARGIN));
+    && (!shown || near(g, { x: b.x - MARGIN, y: b.y - MARGIN, width: b.width + 2 * MARGIN, height: b.height + 2 * MARGIN }));
 }
 
 function resync() {
@@ -166,4 +168,4 @@ function resync() {
   follow();
 }
 
-module.exports = { create, attach, setPinned, raise, toTop, setEnabled, setLevel, setThumbOverflow, onPlayerState, onMeter, isInSync, resync, MARGIN };
+module.exports = { create, attach, setPinned, raise, toTop, setEnabled, setLevel, setThumbOverflow, onPlayerState, onMeter, isInSync, resync };

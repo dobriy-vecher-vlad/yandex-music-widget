@@ -73,7 +73,8 @@ function parseLrc(lrc) {
   for (const raw of lrc.split(/\r?\n/)) {
     const stamps = [...raw.matchAll(/\[(\d+):(\d+(?:\.\d+)?)\]/g)];
     if (!stamps.length) continue;
-    const text = raw.replace(/\[[^\]]*\]/g, '').trim();
+    // <00:12.34> — отметки отдельных слов в расширенном LRC
+    const text = raw.replace(/\[[^\]]*\]|<\d+:\d+(?:\.\d+)?>/g, '').trim();
     for (const s of stamps) lines.push({ from: Number(s[1]) * 60 + Number(s[2]), text });
   }
   lines.sort((a, b) => a.from - b.from);
@@ -82,7 +83,8 @@ function parseLrc(lrc) {
 
 function toResult(record) {
   if (!record) return null;
-  if (record.syncedLyrics) return { source: 'lrclib', synced: true, lines: parseLrc(record.syncedLyrics) };
+  const synced = record.syncedLyrics ? parseLrc(record.syncedLyrics) : [];
+  if (synced.length) return { source: 'lrclib', synced: true, lines: synced };
   if (record.plainLyrics) {
     return { source: 'lrclib', synced: false, lines: record.plainLyrics.split(/\r?\n/).map((text) => ({ text: text.trim() })) };
   }
@@ -102,36 +104,46 @@ async function request(endpoint, params) {
 async function lookupRemote({ title, artist, album, duration }) {
   const exact = { track_name: title, artist_name: artist, duration: Math.round(duration) };
   if (album) exact.album_name = album;
-  const direct = await request('get', exact).catch(() => null);
+  let failure = null;
+  const direct = await request('get', exact).catch((e) => { failure = e; return null; });
   if (direct && (direct.syncedLyrics || direct.plainLyrics)) return direct;
 
   const found = (await request('search', { track_name: title, artist_name: artist })) || [];
   const close = found.filter((r) => !duration || Math.abs(r.duration - duration) <= DURATION_TOLERANCE);
-  return close.find((r) => r.syncedLyrics) || close.find((r) => r.plainLyrics) || null;
+  const best = close.find((r) => r.syncedLyrics) || close.find((r) => r.plainLyrics) || null;
+  if (!best && failure) throw failure; // точный запрос не удался — «не нашли» утверждать нельзя
+  return best;
 }
 
+// key — запись в кэше (по ней запоминается сдвиг), offset — на сколько секунд текст показывать позже.
+const withOffset = (key, { result, offset }) => (result ? { ...result, key, offset: Number(offset) || 0 } : null);
+
+// Сдвиг синхронного текста, который пользователь подобрал для этого трека.
+function setOffset(key, offset) {
+  const entry = loadCache()[key];
+  if (!entry || !Number.isFinite(offset)) return;
+  entry.offset = offset;
+  saveCache();
+}
+
+// Текст, null («не нашли») или исключение, если сеть или сервис недоступны: тогда виджет спросит ещё раз.
 async function lookup({ title, artists, album, duration }) {
   if (!title) return null;
   duration = Number(duration) || 0;
   const artist = (artists && artists[0]) || '';
   const key = `${artist}|${title}|${Math.round(duration)}`.toLowerCase();
   const cached = loadCache()[key];
-  if (cached && (cached.result || Date.now() - cached.at < MISS_TTL)) return cached.result;
+  if (cached && (cached.result || Date.now() - cached.at < MISS_TTL)) return withOffset(key, cached);
 
   const variants = [...new Set([title, cleanTitle(splitArtistFromTitle(title, artist))])];
   let record = null;
-  try {
-    for (const variant of variants) {
-      record = await lookupRemote({ title: variant, artist, album, duration });
-      if (record) break;
-    }
-  } catch {
-    return null; // сеть или сервис недоступны — «не нашли» не кешируем
+  for (const variant of variants) {
+    record = await lookupRemote({ title: variant, artist, album, duration });
+    if (record) break;
   }
-  const result = toResult(record);
-  cache[key] = { at: Date.now(), result };
+  cache[key] = { at: Date.now(), result: toResult(record) };
   saveCache();
-  return result;
+  return withOffset(key, cache[key]);
 }
 
-module.exports = { lookup };
+module.exports = { lookup, setOffset, parseLrc, cleanTitle, splitArtistFromTitle };

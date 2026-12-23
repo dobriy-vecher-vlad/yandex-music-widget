@@ -88,7 +88,8 @@ async function act(name, ...args) {
     return await window.widget.act(name, ...args);
   } catch (e) {
     console.warn(name, e);
-    if (rawState && name !== 'lyrics') {
+    if (name === 'seek') sought = null;
+    if (rawState) {
       renderedQueueKey = ''; // и сердечко в строке очереди, переключённое прямо в DOM
       applyState(rawState);
     }
@@ -122,7 +123,9 @@ const actions = {
     renderLike();
     act('dislike', state.track.id, state.track.albumId);
   },
-  mute: () => setVolume(volume.value > 0 ? 0 : volume.restore),
+  mute: () => toggleMute(),
+  'volume-up': () => nudgeVolume(0.05),
+  'volume-down': () => nudgeVolume(-0.05),
   shuffle: () => act('shuffle'),
   repeat: () => act('repeat'),
   pin: () => window.widget.setPinned(!ui.pinned),
@@ -133,6 +136,9 @@ const actions = {
   'panel-lyrics': () => window.widget.setLayout('art', ui.panel === 'lyrics' ? null : 'lyrics'),
   'tab-queue': () => window.widget.setLayout('art', 'queue'),
   'tab-lyrics': () => window.widget.setLayout('art', 'lyrics'),
+  'lyrics-earlier': () => shiftLyrics(-LYRICS_SHIFT_SEC),
+  'lyrics-later': () => shiftLyrics(LYRICS_SHIFT_SEC),
+  'lyrics-shift-reset': () => shiftLyrics(0),
 };
 
 function ripple(button, event) {
@@ -150,7 +156,7 @@ document.addEventListener('click', (e) => {
   if (!button || button.disabled) return;
   // клик, которым закончилось перетаскивание окна (например, за обложку в полосе), не считается нажатием
   if (justDragged) return;
-  if (button.matches('button')) ripple(button, e);
+  if (button.matches('.btn')) ripple(button, e); // волна нарисована только для круглых кнопок
   actions[button.dataset.action]?.();
 });
 
@@ -181,6 +187,8 @@ function setResizeCursor(edge) {
 
 window.addEventListener('pointermove', (e) => {
   if (resizing) {
+    // кнопку уже отпустили, а pointerup не дошёл (виджет спрятали посреди жеста)
+    if (!(e.buttons & 1)) return endResize();
     window.widget.resizeMove(e.screenX, e.screenY);
     return;
   }
@@ -245,6 +253,33 @@ document.addEventListener('pointerup', endDrag);
 document.addEventListener('pointercancel', endDrag);
 
 // ---------- таймлайн ----------
+// После перемотки плеер ещё мгновение (а пока место не загружено — и дольше) сообщает прежнюю позицию.
+// Держим выбранную, пока он до неё не дойдёт, иначе полоса и текст отскакивали бы назад.
+const SEEK_HOLD_MS = 3000;
+const SEEK_NEAR_SEC = 2;
+let sought = null; // { position, at }
+
+function seekTo(position) {
+  base = { position, at: performance.now(), playing: base.playing };
+  sought = { position, at: base.at };
+  act('seek', position);
+}
+
+// Позиция от плеера: at — когда она пришла.
+function setBase(position, at, playing) {
+  if (sought) {
+    const now = performance.now();
+    const elapsed = (since) => (playing ? (now - since) / 1000 : 0);
+    const wanted = sought.position + elapsed(sought.at);
+    if (now - sought.at < SEEK_HOLD_MS && Math.abs(position + elapsed(at) - wanted) > SEEK_NEAR_SEC) {
+      base = { position: wanted, at: now, playing };
+      return;
+    }
+    sought = null;
+  }
+  base = { position, at, playing };
+}
+
 $$('[data-slider]').forEach((slider) => {
   const valueAt = (e) => {
     const r = slider.getBoundingClientRect();
@@ -260,10 +295,9 @@ $$('[data-slider]').forEach((slider) => {
   slider.addEventListener('pointerup', () => {
     if (seeking?.slider !== slider) return;
     const value = seeking.value;
-    base = { position: value, at: performance.now(), playing: base.playing };
     seeking = null;
     slider.classList.remove('is-seeking');
-    act('seek', value);
+    seekTo(value);
   });
   // Потеряли захват (окно спрятали, всплыло другое окно): отпускания не будет — отменяем перемотку, не применяя её.
   const cancelSeek = () => {
@@ -310,7 +344,9 @@ function setGlowLevel(value) {
 // Громкость меняем сразу в интерфейсе, а в Яндекс Музыку отправляем не чаще раза в 50 мс.
 // Пока пользователь двигает слайдер (и ещё немного после), громкость из снимков плеера не применяем,
 // иначе запоздавший снимок отбросит ползунок назад.
-const volume = { value: 1, restore: 0.5, heldUntil: 0, timer: null };
+// restore — громкость, к которой вернёт кнопка звука, before — какой она была в начале нынешнего движения:
+// если колесом дошли до нуля, вернуть нужно её, а не последние 5%.
+const volume = { value: 1, restore: 0.5, before: 0.5, heldUntil: 0, timer: null };
 
 function renderVolume() {
   renderLevel('volume', volume.value);
@@ -322,9 +358,17 @@ function renderVolume() {
   volumeFill.style.width = `${volume.value * 100}%`;
 }
 
+function toggleMute() {
+  if (volume.value === 0) return setVolume(volume.restore);
+  volume.before = volume.value;
+  volume.heldUntil = performance.now() + 1500; // нынешняя громкость и есть начало движения
+  setVolume(0);
+}
+
 function setVolume(value) {
+  if (performance.now() >= volume.heldUntil && volume.value > 0) volume.before = volume.value;
   volume.value = clamp01(value);
-  if (volume.value > 0) volume.restore = volume.value;
+  volume.restore = volume.value || volume.before;
   volume.heldUntil = performance.now() + 1500;
   renderVolume();
   if (!volume.timer) {
@@ -347,6 +391,16 @@ const levels = {
   volume: { get: () => volume.value, set: setVolume },
 };
 
+// Сколько прибавить к уровню от 0 до 1 по событию колеса: щелчок — 5%. Быструю прокрутку Chromium склеивает
+// в одно событие, а тачпад шлёт доли щелчка, — поэтому считаем щелчки (120 единиц) и копим остаток.
+let wheelRest = 0;
+function wheelLevel(e) {
+  wheelRest += (e.wheelDeltaY / 120) * 0.05;
+  const step = Math.trunc(wheelRest * 100 + Math.sign(wheelRest) * 1e-6) / 100;
+  wheelRest -= step;
+  return step;
+}
+
 $$('.pop-ctl').forEach((ctl) => {
   const kind = ctl.dataset.pop;
   const level = levels[kind];
@@ -363,19 +417,31 @@ $$('.pop-ctl').forEach((ctl) => {
   ctl.addEventListener('pointerleave', () => window.widget.popLeave());
   ctl.addEventListener('wheel', (e) => {
     e.stopPropagation();
-    level.set(level.get() + (e.deltaY < 0 ? 0.05 : -0.05));
+    level.set(level.get() + wheelLevel(e));
   }, { passive: true });
 });
 
 // ---------- громкость колесом над обложкой и полосой ----------
 let hudTimer = null;
-app.addEventListener('wheel', (e) => {
-  if (!state?.ready || app.dataset.status !== 'ready' || e.target.closest('.panel-body')) return;
-  setVolume(volume.value + (e.deltaY < 0 ? 0.05 : -0.05));
+function nudgeVolume(delta) {
+  setVolume(volume.value + delta);
   hud.classList.add('is-visible');
   clearTimeout(hudTimer);
   hudTimer = setTimeout(() => hud.classList.remove('is-visible'), 1200);
+}
+app.addEventListener('wheel', (e) => {
+  if (!state?.ready || app.dataset.status !== 'ready' || e.target.closest('.panel-body')) return;
+  nudgeVolume(wheelLevel(e));
 }, { passive: true });
+
+// ---------- меню трека по правой кнопке: у строки очереди — её трек, иначе — текущий ----------
+document.addEventListener('contextmenu', (e) => {
+  e.preventDefault();
+  if (app.dataset.status !== 'ready') return;
+  const row = e.target.closest('.row');
+  const track = row ? state.queue.items.find((i) => i.index === Number(row.dataset.index)) : state.track;
+  if (track) window.widget.trackMenu({ id: track.id, albumId: track.albumId, title: track.title, artists: track.artists });
+});
 
 // ---------- отрисовка ----------
 function renderPlayButtons(playing) {
@@ -398,13 +464,19 @@ function renderLike() {
 }
 
 // Обложка не загрузилась (адрес сменился, нет сети, 404): убираем src, и под <img> видна заглушка из CSS.
-// Событие error не всплывает — слушаем на фазе перехвата.
+// Событие error не всплывает — слушаем на фазе перехвата. Через COVER_RETRY_MS адрес пробуем снова:
+// сеть могла пропасть ненадолго.
+const COVER_RETRY_MS = 30000;
+const failedCovers = new Map(); // адрес → когда не загрузился
+const isCoverFailed = (url) => performance.now() - (failedCovers.get(url) ?? -Infinity) < COVER_RETRY_MS;
 document.addEventListener('error', (e) => {
   const img = e.target;
   if (!(img instanceof HTMLImageElement)) return;
   if (img.dataset.bind === 'cover') {
-    img.dataset.failed = img.getAttribute('src') || '';
+    failedCovers.set(img.getAttribute('src'), performance.now());
     img.removeAttribute('src');
+    clearTimeout(renderTrack.retry);
+    renderTrack.retry = setTimeout(() => { if (state?.ready) renderTrack(); }, COVER_RETRY_MS + 100);
   } else if (img.closest('.row-cover')) {
     img.remove();
   }
@@ -415,8 +487,8 @@ function renderTrack() {
   bindAll('title', (el) => setRunText(el, t ? t.title + (t.version ? ` · ${t.version}` : '') : ''));
   bindAll('artists', (el) => setRunText(el, t ? artistsText(t) : ''));
   bindAll('cover', (el) => {
-    // адрес, который уже не загрузился, повторно не просим: иначе каждое обновление состояния дёргало бы сеть
-    const src = t?.cover && el.dataset.failed !== t.cover ? t.cover : '';
+    // адрес, который только что не загрузился, сразу не просим: иначе каждое обновление состояния дёргало бы сеть
+    const src = t?.cover && !isCoverFailed(t.cover) ? t.cover : '';
     if (el.getAttribute('src') !== src) src ? el.setAttribute('src', src) : el.removeAttribute('src');
   });
   if (t?.averageColor) {
@@ -464,7 +536,10 @@ function renderLayout() {
   document.querySelector('[data-action="tab-lyrics"]').classList.toggle('is-active', ui.panel === 'lyrics');
   if (state) renderControls();
   if (ui.panel === 'lyrics') loadLyrics();
-  if (ui.panel === 'queue') requestAnimationFrame(() => scrollQueueToCurrent(true));
+  if (ui.panel === 'queue') {
+    if (state?.ready) renderQueue();
+    requestAnimationFrame(() => scrollQueueToCurrent(true));
+  }
 }
 
 const STATUS_TEXT = {
@@ -472,7 +547,7 @@ const STATUS_TEXT = {
   'no-port': ['Яндекс Музыка запущена без доступа для виджета. Перезапустите её, чтобы виджет заработал', 'Перезапустить', () => window.widget.relaunchYM()],
   'not-running': ['Яндекс Музыка не запущена', 'Запустить', () => window.widget.launchYM()],
   'not-installed': ['Яндекс Музыка для Windows не установлена'],
-  idle: ['Сейчас ничего не играет. Включите музыку в Яндекс Музыке', 'Открыть Яндекс Музыку', () => window.widget.focusYM()],
+  idle: ['Сейчас ничего не играет. Включите музыку в Яндекс Музыке', 'Открыть Яндекс Музыку', () => window.widget.launchYM()],
 };
 
 function renderStatus() {
@@ -492,6 +567,7 @@ function renderStatus() {
 
 // ---------- очередь ----------
 function renderQueue() {
+  if (ui.panel !== 'queue') return; // закрытую панель не строим: она соберётся при открытии
   const q = state.queue;
   const key = JSON.stringify([q.index, q.items.map((i) => [i.index, i.id, i.liked])]);
   if (key === renderedQueueKey) return;
@@ -548,23 +624,66 @@ const LYRICS_IDLE_MS = 3000;
 const PREPARE_SEC = 3;
 let lyricsView = null;
 
+// Порядок: синхронный текст Яндекса, синхронный из LRCLIB, обычный текст Яндекса, обычный из LRCLIB.
+// Обычный текст Яндекса показываем сразу, не дожидаясь LRCLIB: найдётся синхронный — заменим.
 async function loadLyrics() {
   const t = state?.track;
-  if (!t || ui.panel !== 'lyrics' || lyrics.trackId === t.id) return;
-  lyrics = { trackId: t.id, data: null, loading: true };
+  if (!t || ui.panel !== 'lyrics' || (lyrics.trackId === t.id && !lyrics.failed)) return;
+  const token = {}; // свой у каждого запроса: ответ на прежний не должен затереть новый
+  lyrics = { trackId: t.id, token, data: null, loading: true, failed: false };
   renderLyrics();
-  let data = t.hasSyncLyrics ? await act('lyrics', t.id) : null;
-  if (!data?.lines?.length) {
-    data = await window.widget.lookupLyrics({
-      title: t.title,
-      artists: t.artists.map((a) => a.name),
-      album: t.albumTitle,
-      duration: t.durationSec || state.duration,
-    }).catch(() => null);
-  }
-  if (lyrics.trackId !== t.id) return;
-  lyrics = { trackId: t.id, data, loading: false };
-  renderLyrics();
+  const put = (data, failed = false) => {
+    if (lyrics.token !== token || (data && data === lyrics.data)) return;
+    lyrics = { trackId: t.id, token, data, loading: false, failed };
+    renderLyrics();
+  };
+  const usable = (data) => (data?.lines?.some((l) => l.text) ? data : null);
+  let failed = false; // хотя бы один источник не ответил: «не найден» утверждать нельзя
+  const ask = (name) => window.widget.act(name, t.id).then(usable, () => { failed = true; return null; });
+
+  const synced = t.hasSyncLyrics ? await ask('lyrics') : null;
+  if (synced) return put(synced);
+  if (lyrics.token !== token) return;
+
+  const plainRequest = t.hasLyrics || t.hasSyncLyrics ? ask('lyricsText') : Promise.resolve(null);
+  const onlineRequest = window.widget.lookupLyrics({
+    title: t.title,
+    artists: t.artists.map((a) => a.name),
+    album: t.albumTitle,
+    duration: t.durationSec || state.duration,
+  }).then(usable, () => { failed = true; return null; });
+  plainRequest.then((plain) => { if (plain) put(plain); });
+  const online = await onlineRequest;
+  if (online?.synced) return put(online);
+  const plain = await plainRequest;
+  put(plain || online, !plain && !online && failed);
+}
+
+function reloadLyrics() {
+  lyrics = { trackId: null, data: null, loading: false };
+  loadLyrics();
+}
+
+// Сдвиг текста из LRCLIB: он сделан под другую версию записи и часто спешит или отстаёт. Запоминается для трека.
+const LYRICS_SHIFT_SEC = 0.5;
+const LYRICS_SHIFT_MAX = 30;
+const canShiftLyrics = () => Boolean(lyrics.data?.synced && lyrics.data.key);
+
+function shiftLyrics(delta) {
+  if (!canShiftLyrics()) return;
+  const { data } = lyrics;
+  data.offset = delta ? Math.min(LYRICS_SHIFT_MAX, Math.max(-LYRICS_SHIFT_MAX, data.offset + delta)) : 0;
+  window.widget.setLyricsOffset(data.key, data.offset);
+  renderLyricsShift();
+  updateLyrics(currentPosition());
+}
+
+function renderLyricsShift() {
+  app.classList.toggle('can-shift-lyrics', canShiftLyrics());
+  if (!canShiftLyrics()) return;
+  const { offset } = lyrics.data;
+  const sign = offset > 0 ? '+' : offset < 0 ? '−' : '';
+  document.getElementById('lyrics-shift').textContent = `${sign}${Math.abs(offset).toFixed(1).replace('.', ',')} с`;
 }
 
 function lyricsFooterText(data) {
@@ -576,9 +695,19 @@ function renderLyrics() {
   lyricsView = null;
   lyricsEl.className = 'lyrics';
   delete lyricsEl.dataset.state;
+  renderLyricsShift();
   const note = (text) => { const div = document.createElement('div'); div.className = 'lyrics-note'; div.textContent = text; return div; };
   if (lyrics.loading) return lyricsEl.replaceChildren(note('Загружаем текст…'));
   const data = lyrics.data;
+  if (lyrics.failed) {
+    const retry = document.createElement('button');
+    retry.className = 'pill';
+    retry.textContent = 'Повторить';
+    retry.addEventListener('click', reloadLyrics);
+    const box = note('Не удалось загрузить текст');
+    box.append(retry);
+    return lyricsEl.replaceChildren(box);
+  }
   if (!data?.lines?.length) return lyricsEl.replaceChildren(note('Текст для этого трека не найден'));
 
   const track = document.createElement('div');
@@ -595,8 +724,8 @@ function renderLyrics() {
     if (data.synced) {
       // любая строка — перемотка к её началу, без предварительной прокрутки колесом
       slide.addEventListener('click', () => {
-        base = { position: line.from, at: performance.now(), playing: base.playing };
-        act('seek', line.from + 0.01);
+        const position = Math.max(0, line.from + (data.offset || 0));
+        seekTo(position + 0.01);
         endLyricsScroll();
       });
     }
@@ -670,6 +799,7 @@ function slideTo(view, index, instant) {
 function updateLyrics(pos, force) {
   const view = lyricsView;
   if (!view || ui.panel !== 'lyrics') return;
+  pos -= view.data.offset || 0; // положительный сдвиг — текст показываем позже
   const lines = view.data.lines;
   const nextState = lyricsState(pos, lines);
   let active = -1;
@@ -826,6 +956,7 @@ function syncVideo() {
 // «Предыдущий» так не предугадать: после первых секунд трека он перематывает в начало текущего.
 const SKIP_HOLD_MS = 5000;
 let rawState = null; // последнее состояние от Яндекс Музыки, без предугаданного трека
+let rawAt = 0; // когда пришла его позиция: состояние показываем и повторно, а трек с тех пор ушёл вперёд
 let skipTo = null; // { index, until }
 
 function skipNext() {
@@ -836,14 +967,14 @@ function skipNext() {
   if (!item) return;
   skipTo = { index: item.index, until: performance.now() + SKIP_HOLD_MS };
   clearTimeout(skipNext.timer);
-  skipNext.timer = setTimeout(() => rawState && applyState(rawState), SKIP_HOLD_MS + 50);
+  skipNext.timer = setTimeout(() => { if (skipTo && rawState) applyState(rawState); }, SKIP_HOLD_MS + 50);
   applyState(rawState);
 }
 
 // Состояние с предугаданным треком, пока плеер не дошёл до него; иначе — как есть.
 function withSkip(next) {
   if (!skipTo) return next;
-  const item = next.ready && next.queue && next.queue.index < skipTo.index && performance.now() < skipTo.until
+  const item = next.ready && next.track && next.queue && next.queue.index < skipTo.index && performance.now() < skipTo.until
     && next.queue.items.find((i) => i.index === skipTo.index);
   if (!item) {
     skipTo = null;
@@ -854,6 +985,11 @@ function withSkip(next) {
 }
 
 // ---------- события из main ----------
+function receiveState(raw) {
+  rawAt = performance.now();
+  applyState(raw);
+}
+
 function applyState(raw) {
   rawState = raw;
   const next = withSkip(raw);
@@ -873,7 +1009,8 @@ function applyState(raw) {
   }
   document.body.classList.toggle('ym-light-theme', state.theme === 'light');
   document.body.classList.toggle('ym-dark-theme', state.theme !== 'light');
-  base = { position: state.position, at: performance.now(), playing: state.playing };
+  if (trackChanged) sought = null;
+  setBase(state.position, state === raw ? rawAt : performance.now(), state.playing);
   app.classList.toggle('is-loading', Boolean(state.loading));
   syncVolume(state.volume);
   renderStatus();
@@ -895,18 +1032,24 @@ async function loadSprite() {
   Object.assign(ui, init.settings, { status: init.status });
   shown = init.shown !== false; // запуск в фоне: окно скрыто, цикл кадров не нужен
   renderLayout();
-  if (init.state) applyState(init.state);
+  if (init.state) receiveState(init.state);
   renderStatus();
 
-  window.widget.onState(applyState);
+  window.widget.onState(receiveState);
   window.widget.onPosition(({ position, playing }) => {
+    if (rawState) {
+      rawState = { ...rawState, position };
+      rawAt = performance.now();
+    }
     if (skipTo) return; // позиция ещё прежнего трека
-    base = { position, at: performance.now(), playing };
+    setBase(position, performance.now(), playing);
     syncVideo();
   });
   window.widget.onStatus((status) => { ui.status = status; renderStatus(); });
   window.widget.onLayout(({ mode, panel }) => { ui.mode = mode; ui.panel = panel; renderLayout(); syncVideo(); });
   window.widget.onVideoCovers((enabled) => { ui.videoCovers = enabled; syncVideo(); });
+  window.widget.onCommand((name) => { if (state?.ready && state.track) actions[name === 'play' ? 'toggle' : name]?.(); });
+  window.widget.onLyricsOnline(() => { if (!lyrics.data?.synced) reloadLyrics(); });
   window.widget.onPinned((pinned) => { ui.pinned = pinned; renderLayout(); });
   window.widget.onGlow((glow) => { ui.glow = glow; renderLayout(); });
   window.widget.onPopSet(({ kind, value }) => levels[kind]?.set(value));

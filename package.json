@@ -1,7 +1,7 @@
 {
   "name": "yandex-music-widget",
   "productName": "Yandex Music Widget",
-  "version": "1.0.2",
+  "version": "1.1.0",
   "description": "Виджет плеера для Яндекс Музыки на Windows 11",
   "author": "Oleg Poletsky",
   "license": "UNLICENSED",
@@ -14,12 +14,18 @@
   "private": true,
   "scripts": {
     "start": "electron .",
+    "test": "node --test \"test/*.test.js\"",
     "icon": "electron build/make-icon.js",
     "dist": "electron-builder --win --publish never"
   },
   "devDependencies": {
-    "electron": "^45.2.1",
+    "electron": "^45.8.2",
     "electron-builder": "^26.18.0"
+  },
+  "overrides": {
+    "electron-updater": {
+      "semver": "^7.8.6"
+    }
   },
   "build": {
     "appId": "io.github.dobriy-vecher-vlad.yandex-music-widget",
@@ -80,6 +86,6 @@
   },
   "dependencies": {
     "electron-updater": "^6.8.11",
-    "koffi": "^3.3.6"
+    "koffi": "^3.5.1"
   }
 }

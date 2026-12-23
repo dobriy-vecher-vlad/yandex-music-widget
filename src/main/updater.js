@@ -5,10 +5,11 @@
 // «Обновить до … сейчас». Ручная проверка заканчивается уведомлением Windows с результатом.
 // Из исходников (npm start) ничего не делает: там нет app-update.yml, да и обновлять нечего.
 const { app } = require('electron');
-const { log } = require('./log');
+const { log, brief } = require('./log');
 
 const FIRST_CHECK_MS = 30 * 1000; // после запуска даём виджету спокойно подключиться к Яндекс Музыке
 const CHECK_EVERY_MS = 4 * 60 * 60 * 1000;
+const RETRY_MS = 10 * 60 * 1000; // после неудачной проверки (нет сети, GitHub не ответил) пробуем раньше
 const IDLE_POLL_MS = 15 * 1000;
 const IDLE_NEEDED_MS = 60 * 1000; // столько тишины подряд, прежде чем ставить обновление
 
@@ -21,6 +22,7 @@ let onChange = () => {};
 let notify = () => {};
 let idleSince = 0;
 let idleTimer = null;
+let retryTimer = null;
 
 function setState(next) {
   state = { ...state, ...next };
@@ -37,7 +39,8 @@ function start(options) {
   // только их и не видела обычный последний релиз.
   updater.allowPrerelease = false;
   updater.autoInstallOnAppQuit = true; // вышли из виджета раньше — обновление поставится при выходе
-  updater.logger = { info() {}, warn: (m) => log(`обновление: ${m}`), error: (m) => log(`обновление: ${m}`), debug() {} };
+  // ошибки пишет обработчик 'error' ниже: здесь они бы повторились вместе со стеком
+  updater.logger = { info() {}, warn: (m) => log(`обновление: ${brief(m)}`), error() {}, debug() {} };
 
   updater.on('checking-for-update', () => setState({ phase: 'checking' }));
   updater.on('update-not-available', () => {
@@ -63,8 +66,10 @@ function start(options) {
     watchIdle();
   });
   updater.on('error', (e) => {
-    log(`обновление: ошибка — ${e?.message || e}`);
+    log(`обновление: ошибка — ${brief(e?.message || e)}`);
     if (state.phase === 'ready') return; // уже скачанное обновление ошибка новой проверки не отменяет
+    clearTimeout(retryTimer);
+    retryTimer = setTimeout(check, RETRY_MS);
     setState({ phase: 'error' });
     if (manual) notify('Не удалось проверить обновления. Подробности — в widget.log');
     manual = false;
@@ -76,7 +81,8 @@ function start(options) {
 
 function check() {
   if (!updater || ['checking', 'downloading', 'ready'].includes(state.phase)) return;
-  updater.checkForUpdates().catch(() => {}); // ошибку уже записал обработчик 'error'
+  // ошибку уже записал обработчик 'error'; у скачивания свой промис, его отказ тоже гасим
+  updater.checkForUpdates().then((r) => r?.downloadPromise?.catch(() => {})).catch(() => {});
 }
 
 // Проверка из меню трея. Обновление уже скачано — ставим его сразу.

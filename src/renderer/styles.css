@@ -27,7 +27,7 @@ button { font: inherit; border: none; background: none; color: inherit; }
 svg { display: block; width: var(--ym-icon-size-xs); height: var(--ym-icon-size-xs); flex-shrink: 0; }
 svg.i20 { width: var(--ym-icon-size-xxs); height: var(--ym-icon-size-xxs); }
 .grow { flex: 1; }
-.btn-flip svg { transform: rotate(180deg); }
+
 
 #app {
   /* Фон как у плеер-бара: тон и насыщенность обложки, светлота 20% */
@@ -306,7 +306,7 @@ svg.i20 { width: var(--ym-icon-size-xxs); height: var(--ym-icon-size-xxs); }
   flex-direction: column;
   border-top: .0625rem solid var(--ym-outline-color-primary-disabled);
 }
-.panel-head { display: flex; align-items: center; padding: var(--ym-spacer-size-xs) var(--ym-spacer-size-xs) var(--ym-spacer-size-xxxs) var(--ym-spacer-size-m); }
+.panel-head { display: flex; align-items: center; min-height: 46px; padding: var(--ym-spacer-size-xs) var(--ym-spacer-size-xs) var(--ym-spacer-size-xxxs) var(--ym-spacer-size-m); }
 .tabs { display: flex; gap: var(--ym-spacer-size-xxxs); }
 .tab {
   height: 32px;
@@ -326,7 +326,10 @@ svg.i20 { width: var(--ym-icon-size-xxs); height: var(--ym-icon-size-xxs); }
 }
 .queue-tools { display: flex; }
 .queue-tools .btn-m { width: 36px; height: 36px; }
-#app[data-panel="lyrics"] .queue-tools { visibility: hidden; }
+#app[data-panel="lyrics"] .queue-tools { display: none; }
+.lyrics-tools { display: none; align-items: center; }
+#app[data-panel="lyrics"].can-shift-lyrics .lyrics-tools { display: flex; }
+.lyrics-tools .tab { min-width: 32px; padding: 0 var(--ym-spacer-size-xs); font-variant-numeric: tabular-nums; }
 
 .panel-body { position: relative; flex: 1; min-height: 0; }
 .queue, .lyrics {
@@ -483,6 +486,7 @@ svg.i20 { width: var(--ym-icon-size-xxs); height: var(--ym-icon-size-xxs); }
   font-size: var(--ym-font-size-label-m);
   color: var(--ym-controls-color-secondary-text-enabled);
 }
+.lyrics-note .pill { display: block; margin: var(--ym-spacer-size-l) auto 0; }
 
 /* ---------- режим «полоса» ---------- */
 /* одна строка, по краям везде 10 px; таймлайн рисуется поверх нижнего отступа */

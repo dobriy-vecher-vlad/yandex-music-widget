@@ -8,7 +8,8 @@ contextBridge.exposeInMainWorld('widget', {
   lookupLyrics: (track) => ipcRenderer.invoke('lyrics:lookup', track),
   relaunchYM: () => ipcRenderer.invoke('ym:relaunch'),
   launchYM: () => ipcRenderer.invoke('ym:launch'),
-  focusYM: () => ipcRenderer.invoke('ym:focus'),
+  setLyricsOffset: (key, offset) => ipcRenderer.send('lyrics:offset', key, offset),
+  trackMenu: (track) => ipcRenderer.send('ui:track-menu', track),
   setLayout: (mode, panel) => ipcRenderer.send('ui:layout', { mode, panel }),
   setPinned: (pinned) => ipcRenderer.send('ui:pin', pinned),
   setGlow: (enabled) => ipcRenderer.send('ui:glow', enabled),
@@ -33,4 +34,6 @@ contextBridge.exposeInMainWorld('widget', {
   onGlow: on('ui:glow'),
   onVideoCovers: on('ui:video-covers'),
   onShown: on('ui:shown'),
+  onCommand: on('ui:command'),
+  onLyricsOnline: on('ui:lyrics-online'),
 });

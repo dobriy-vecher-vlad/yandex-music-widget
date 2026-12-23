@@ -1,0 +1,64 @@
+/* Запасные значения токенов Яндекс Музыки. Настоящие приходят из установленного приложения (ymw://tokens)
+   и перекрывают эти; без них экран «Яндекс Музыка не установлена» остался бы без фона и цветов. */
+:root {
+  --ym-background-color-primary-enabled-header: rgba(0,0,0,.5);
+  --ym-background-color-primary-enabled-menu: rgba(26,26,26,.7);
+  --ym-background-color-primary-enabled-player: #141414;
+  --ym-background-color-primary-enabled-popover: #1a1a1a;
+  --ym-background-color-secondary-enabled-blur: #3d3d3d;
+  --ym-controls-color-primary-default-enabled: #ff0;
+  --ym-controls-color-primary-default-hovered: #dada0b;
+  --ym-controls-color-primary-default-pressed: #ffff80;
+  --ym-controls-color-primary-on_default-enabled: #000;
+  --ym-controls-color-secondary-card-enabled: rgba(26,26,26,.9);
+  --ym-controls-color-secondary-card-hovered: rgba(51,51,51,.9);
+  --ym-controls-color-secondary-default-enabled: hsla(0,0%,100%,.08);
+  --ym-controls-color-secondary-default-hovered: hsla(0,0%,100%,.12);
+  --ym-controls-color-secondary-on_default-enabled: #e6e6e6;
+  --ym-controls-color-secondary-on_default-hovered: #e6e6e6;
+  --ym-controls-color-secondary-on_outline-enabled: #e6e6e6;
+  --ym-controls-color-secondary-outline-enabled_stroke: #4d4d4d;
+  --ym-controls-color-secondary-outline-pressed: #4d4d4d;
+  --ym-controls-color-secondary-text-disabled: hsla(0,0%,100%,.08);
+  --ym-controls-color-secondary-text-enabled: hsla(0,0%,100%,.5);
+  --ym-controls-color-secondary-text-enabled_variant: #fff;
+  --ym-controls-color-secondary-text-hovered: #e6e6e6;
+  --ym-duration-transition: 0.3s;
+  --ym-font-heading: "YSMusic Headline",sans-serif;
+  --ym-font-line-height-label-m: 1.25rem;
+  --ym-font-line-height-label-s: 1.125rem;
+  --ym-font-size-headline-xs: 1.25rem;
+  --ym-font-size-label-m: 0.875rem;
+  --ym-font-size-label-s: 0.8125rem;
+  --ym-font-size-label-xs: 0.75rem;
+  --ym-font-text: "YS Text","Segoe UI",sans-serif;
+  --ym-font-weight-bold: 700;
+  --ym-font-weight-medium: 500;
+  --ym-icon-size-xs: 1.5rem;
+  --ym-icon-size-xxs: 1.25rem;
+  --ym-letter-spacing-m: -0.005rem;
+  --ym-outline-color-primary-disabled: hsla(0,0%,100%,.04);
+  --ym-radius-size-l: 0.75rem;
+  --ym-radius-size-m: 0.5rem;
+  --ym-radius-size-round: 50%;
+  --ym-radius-size-s: 0.375rem;
+  --ym-radius-size-xxl: 1.5rem;
+  --ym-radius-size-xxxl: 6.25rem;
+  --ym-shadow-menu: rgba(0,0,0,.48);
+  --ym-shadow-xl: rgba(0,0,0,.48);
+  --ym-slider-color-primary-disabled: hsla(0,0%,100%,.08);
+  --ym-slider-color-primary-enabled: #e6e6e6;
+  --ym-slider-color-primary-progress: hsla(0,0%,100%,.16);
+  --ym-spacer-size-l: 1rem;
+  --ym-spacer-size-m: 0.75rem;
+  --ym-spacer-size-s: 0.625rem;
+  --ym-spacer-size-xl: 1.25rem;
+  --ym-spacer-size-xs: 0.5rem;
+  --ym-spacer-size-xxl: 1.5rem;
+  --ym-spacer-size-xxxs: 0.25rem;
+  --ym-surface-color-primary-enabled-entity: rgba(0,0,0,.64);
+  --ym-surface-color-primary-enabled-list: hsla(0,0%,100%,.08);
+}
+.ym-light-theme {
+
+}

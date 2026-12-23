@@ -113,4 +113,9 @@ function set({ kind, value }) {
 
 const window_ = () => (alive() ? popWin : null);
 
-module.exports = { create, open, leaveButton, hover, setDragging, update, set, hide, window: window_ };
+function reload() {
+  hide();
+  if (alive()) popWin.webContents.reloadIgnoringCache();
+}
+
+module.exports = { reload, create, open, leaveButton, hover, setDragging, update, set, hide, window: window_ };

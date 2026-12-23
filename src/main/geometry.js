@@ -21,10 +21,32 @@ function normalizeDims(dims = {}) {
   return out;
 }
 
-function sizeFor(mode, panel, dims, view = 'player') {
+// area — рабочая область экрана: обложка с панелью не должны быть выше неё (ноутбук с масштабом 150%).
+// Сначала уступает панель, а когда она дошла до минимума — обложка. Сами dims при этом не меняются.
+function sizeFor(mode, panel, dims, view = 'player', area = null) {
   if (view === 'status') return { ...STATUS_SIZE };
   if (mode === 'bar') return { width: dims.barWidth, height: BAR_HEIGHT };
-  return { width: dims.artWidth, height: panel ? dims.artWidth + dims.panelHeight : dims.artWidth };
+  const maxHeight = area ? area.height - 2 * EDGE_GAP : Infinity;
+  let art = Math.min(dims.artWidth, Math.max(DIMS.artWidth.min, maxHeight));
+  if (!panel) return { width: art, height: art };
+  const panelHeight = Math.max(DIMS.panelHeight.min, Math.min(dims.panelHeight, maxHeight - art));
+  art = Math.max(DIMS.artWidth.min, Math.min(art, maxHeight - panelHeight));
+  return { width: art, height: art + panelHeight };
+}
+
+// Размеры, которые окно занимает на самом деле: на маленьком экране они меньше сохранённых (см. sizeFor).
+// С них начинается изменение размера, иначе край окна прыгал бы от курсора.
+function dimsFromBounds(bounds, mode, panel, dims) {
+  if (mode === 'bar') return { ...dims, barWidth: bounds.width };
+  return { ...dims, artWidth: bounds.width, panelHeight: panel ? bounds.height - bounds.width : dims.panelHeight };
+}
+
+// Ключ набора мониторов: для каждого виджет помнит своё место.
+function displayKey(displays) {
+  return displays
+    .map(({ bounds: b, scaleFactor }) => `${b.x},${b.y},${b.width}x${b.height}@${scaleFactor}`)
+    .sort()
+    .join('|');
 }
 
 // Пересчитывает размер при перетаскивании края окна (proposed — размер по смещению курсора).
@@ -108,6 +130,11 @@ function resizeAnchored(current, size) {
   return clampToArea({ x, y, ...size });
 }
 
+// Одно ли это место с точностью до округления. При масштабе экрана 125–175% Windows округляет границы
+// до целых пикселей, и окно оказывается на 1 px больше или в стороне от того, куда его поставили.
+const ROUNDING = 2;
+const near = (a, b) => ['x', 'y', 'width', 'height'].every((k) => Math.abs(a[k] - b[k]) <= ROUNDING);
+
 const easeOutCubic = (t) => 1 - Math.pow(1 - t, 3);
 
 const animations = new WeakMap();
@@ -115,10 +142,13 @@ const animations = new WeakMap();
 // Жест перетаскивания или изменения размера отменяет идущую анимацию, иначе они борются за границы окна.
 function cancelAnimation(win) {
   clearInterval(animations.get(win));
+  animations.delete(win);
 }
 
+const isAnimating = (win) => animations.has(win);
+
 function animateBounds(win, target, duration = 220) {
-  clearInterval(animations.get(win));
+  cancelAnimation(win);
   const from = win.getBounds();
   const start = Date.now();
   const timer = setInterval(() => {
@@ -132,9 +162,9 @@ function animateBounds(win, target, duration = 220) {
       width: lerp(from.width, target.width ?? from.width),
       height: lerp(from.height, target.height ?? from.height),
     });
-    if (t === 1) clearInterval(timer);
+    if (t === 1) cancelAnimation(win);
   }, 1000 / 120);
   animations.set(win, timer);
 }
 
-module.exports = { normalizeDims, sizeFor, resizeFromEdge, magnetize, clampToArea, defaultPosition, resizeAnchored, animateBounds, cancelAnimation };
+module.exports = { normalizeDims, sizeFor, dimsFromBounds, displayKey, workAreaFor, near, resizeFromEdge, magnetize, clampToArea, defaultPosition, resizeAnchored, animateBounds, cancelAnimation, isAnimating };

@@ -1,5 +1,5 @@
 const path = require('path');
-const { app, BrowserWindow, Menu, Tray, globalShortcut, ipcMain, nativeImage, powerMonitor, protocol, screen } = require('electron');
+const { app, BrowserWindow, Menu, Tray, ipcMain, nativeImage, powerMonitor, protocol, screen } = require('electron');
 
 const ym = require('../ym/app');
 const { Bridge } = require('../ym/bridge');
@@ -7,6 +7,9 @@ const lrclib = require('../lyrics/lrclib');
 const discord = require('../discord/presence');
 const glow = require('./glow');
 const popup = require('./popup');
+const hotkeys = require('./hotkeys');
+const toasts = require('./toasts');
+const trackMenu = require('./track-menu');
 const updater = require('./updater');
 const settingsStore = require('./settings');
 const geo = require('./geometry');
@@ -14,8 +17,10 @@ const win32 = require('./win32');
 const { log } = require('./log');
 
 const CDP_PORT = 9339;
-const HOTKEY = 'Control+Alt+M';
 const STATUS_POLL_MS = 2000;
+const PORT_WAIT_MS = 20 * 1000; // столько ждём, пока Яндекс Музыка, запущенная с портом, его откроет
+const LINK_DELAY_MS = 3000; // ярлыки проверяем, когда виджет уже на экране: обход занимает время
+const DISPLAY_SETTLE_MS = 500; // при смене мониторов Windows присылает несколько событий подряд
 // Окно, которое тоже держится поверх всех (игра в окне без рамки, оверлей), открывшись позже, ложится
 // выше виджета, и Windows сама его уже не поднимет. Пока включено закрепление, виджет дважды в секунду
 // спрашивает у Windows, не накрыт ли он, и если накрыт — поднимается. Без koffi — просто поднимается
@@ -60,6 +65,13 @@ let status = 'connecting';
 let lastState = null;
 let drag = null;
 let resizing = null; // исходные границы, курсор и размеры на начало жеста изменения размера
+// Место, которое выбрал пользователь (перетащил или растянул окно). Размер окна меняется и сам: панель,
+// режим, экран состояния, — и каждый раз считается отсюда. Поэтому виджет, которому панель не поместилась
+// и он поднялся выше, после её закрытия возвращается на прежнее место.
+let home = null;
+let placed = null; // границы, которые мы сами задали окну (см. boundsNow)
+let exiting = false; // приложение завершается: окна можно закрывать по-настоящему
+let pageStamp = null; // с какой версией ресурсов Яндекс Музыки загружены страницы (syncAssets)
 let view = 'status'; // status — экран состояния фиксированного размера, player — сам плеер
 // Должен ли виджет быть на экране по нашей воле. Если Windows спрятала окно, а мы его не прятали,
 // самопроверка (heal) показывает его снова.
@@ -68,15 +80,20 @@ let wantShown = false;
 // ждёт в трее, появляется, когда Яндекс Музыка открыта и подключена, и прячется, когда её закрыли.
 // После тихого обновления установщик запускает виджет с --updated: ведём себя так же, как при входе
 // в Windows, — Яндекс Музыку сами не открываем, показываемся, когда она подключится.
-const BACKGROUND = process.argv.includes('--background') || process.argv.includes('--updated');
-let followHidden = BACKGROUND; // виджет спрятан, потому что Яндекс Музыка не запущена
+const AT_LOGIN = process.argv.includes('--background');
+const UPDATED = process.argv.includes('--updated');
+const BACKGROUND = AT_LOGIN || UPDATED;
+// виджет спрятан, потому что Яндекс Музыка не запущена; без связки показать его потом было бы некому
+// виджет обновился, пока пользователь держал его скрытым
+const startHidden = UPDATED && settings.hidden;
+let followHidden = BACKGROUND && settings.linked && !startHidden;
 // «Закрыть до запуска Яндекс Музыки»: виджет и значок в трее убраны, процесс ждёт следующего её
 // открытия. armed — её уже видели закрытой, и следующий запуск разбудит виджет.
 let sleeping = null; // null — не спит, иначе { armed }
 let ymWasRunning = null; // запущена ли она была при прошлой проверке; null — проверок ещё не было
 let ymSeenRunning = false; // видели её запущенной с тех пор, как виджет последний раз спрятался
 let relaunchedAt = 0; // когда мы сами перезапускали Яндекс Музыку с портом
-let portCheckAt = 0; // когда проверяли командную строку её процесса
+let portFlag = null; // { set, until }: запущена ли она с портом и до какого времени ждать, что он откроется
 const RELAUNCH_GUARD_MS = 30 * 1000;
 
 function send(channel, payload) {
@@ -99,11 +116,71 @@ function registerAssetProtocol() {
   });
 }
 
+// --- место и размер окна ---
+const displayKey = () => geo.displayKey(screen.getAllDisplays());
+
+// Место для нынешнего набора мониторов: запомненное для него, иначе — нынешнее, поправленное под экран.
+function findHome() {
+  const saved = settings.places[displayKey()];
+  if (saved) return geo.clampToArea(saved);
+  const area = screen.getPrimaryDisplay().workArea;
+  const size = geo.sizeFor(settings.mode, settings.panel, settings.dims, 'player', area);
+  if (settings.x == null) return { ...geo.defaultPosition(size), ...size };
+  if (home) return geo.clampToArea(home);
+  // Настройки прежних версий: только координаты, сохранённые то с размером плеера, то экрана состояния.
+  const player = { x: settings.x, y: settings.y, ...size };
+  const fitted = geo.clampToArea(player);
+  if (fitted.x === player.x && fitted.y === player.y) return player;
+  return geo.resizeAnchored({ x: settings.x, y: settings.y, ...geo.sizeFor(null, null, null, 'status') }, size);
+}
+
+function setHome(bounds) {
+  home = bounds;
+  settingsStore.rememberPlace(settings, displayKey(), bounds);
+  settingsStore.save(settings);
+}
+
+// Границы окна для текущего вида: экрана состояния или плеера в выбранном режиме.
+const viewBounds = () => geo.resizeAnchored(home, geo.sizeFor(settings.mode, settings.panel, settings.dims, view, geo.workAreaFor(home)));
+
+// Где окно сейчас. Ответ Windows округлён (geo.near), и если каждый раз отсчитывать от него, окно при
+// масштабе 125–175% растёт на пиксель за каждую перерисовку. Поэтому пока окно там, куда мы его поставили,
+// отвечаем точными границами, а если его сдвинула сама Windows — настоящими.
+function boundsNow() {
+  const actual = win.getBounds();
+  if (!placed || !geo.near(placed, actual)) placed = actual;
+  return placed;
+}
+
+function place(bounds) {
+  placed = bounds;
+  win.setBounds(bounds);
+}
+
+function glide(bounds, duration) {
+  geo.animateBounds(win, bounds, duration);
+  placed = bounds;
+}
+
+let displayTimer = null;
+function onDisplaysChanged() {
+  clearTimeout(displayTimer);
+  displayTimer = setTimeout(() => {
+    if (!win || drag || resizing) return;
+    home = findHome();
+    geo.cancelAnimation(win);
+    place(viewBounds());
+    heal('смена параметров экрана');
+  }, DISPLAY_SETTLE_MS);
+}
+
 // --- окно ---
 function createWindow() {
-  const size = geo.sizeFor(settings.mode, settings.panel, settings.dims, view);
-  const pos = settings.x == null ? geo.defaultPosition(size) : { x: settings.x, y: settings.y };
-  const bounds = geo.clampToArea({ ...pos, ...size });
+  home = findHome();
+  if (settings.x != null) settingsStore.rememberPlace(settings, displayKey(), home);
+  const bounds = viewBounds();
+  placed = bounds;
+  pageStamp = ym.assetsStamp();
 
   // Подложка с ореолом создаётся первой: виджет — её дочернее окно и поэтому всегда над ней.
   // Исключение — режим с кнопкой на панели задач: у дочернего окна кнопки быть не может,
@@ -146,14 +223,40 @@ function createWindow() {
   win.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
   win.once('ready-to-show', () => {
     if (followHidden) return; // запуск в фоне: покажемся, когда подключится Яндекс Музыка
+    if (startHidden) {
+      if (settings.taskbar) win.minimize(); // кнопка на панели задач остаётся, как и была
+      return;
+    }
     wantShown = true;
     win.showInactive();
   });
   // с кнопкой на панели задач сворачивание — это и есть «скрыть» (щелчок по кнопке, hideWidget)
   // без кнопки окно не сворачивается вовсе, и если его свернула система — самопроверка вернёт его
   win.on('minimize', () => { if (settings.taskbar) wantShown = false; });
-  win.on('restore', () => { wantShown = true; });
+  win.on('restore', () => {
+    wantShown = true;
+    // Свёрнутому окну Windows новых границ не присваивает: пока оно было свёрнуто или сворачивалось,
+    // вид мог смениться, а перемещение — не закончиться.
+    if (drag || resizing) return;
+    geo.cancelAnimation(win);
+    place(viewBounds());
+  });
+  // Alt+F4 и «Закрыть окно» на панели задач прячут виджет в трей. Закрытое окно оставило бы на экране
+  // одно свечение, а меню трея обращалось бы к окну, которого уже нет.
+  win.on('close', (e) => {
+    if (exiting) return;
+    e.preventDefault();
+    concealWidget();
+  });
   win.on('closed', () => { win = null; });
+  // Зависшая страница виджета: ждём немного и, если не ожила, перезагружаем.
+  let hung = false;
+  win.on('unresponsive', () => {
+    hung = true;
+    log('страница виджета не отвечает');
+    setTimeout(() => { if (hung && win && !win.isDestroyed()) win.reload(); }, 5000);
+  });
+  win.on('responsive', () => { hung = false; });
   popup.create({
     parent: win,
     onSet: (kind, value) => send('ui:pop-set', { kind, value }),
@@ -181,6 +284,30 @@ function createWindow() {
   }
   // щелчок по кнопке на панели задач разворачивает окно — заодно поднимаем его наверх
   win.on('restore', raise);
+}
+
+// Стили, шрифты и иконки страницы берут из Яндекс Музыки. Её установили или обновили уже при запущенном
+// виджете — перечитываем страницы, иначе виджет остался бы без иконок и цветов до перезапуска.
+function syncAssets() {
+  const stamp = ym.assetsStamp();
+  if (!win || !stamp || stamp === pageStamp) return;
+  pageStamp = stamp;
+  log('ресурсы Яндекс Музыки изменились — перечитываю оформление');
+  drag = resizing = null;
+  win.webContents.reloadIgnoringCache();
+  popup.reload();
+}
+
+// Упавшую страницу загружаем заново, но не бесконечно: если падает раз за разом, перезагрузка не поможет.
+const CRASH_LIMIT = 3;
+let crashes = [];
+function reviveContents(contents) {
+  const now = Date.now();
+  crashes = crashes.filter((at) => now - at < 60 * 1000);
+  if (crashes.length >= CRASH_LIMIT) return log('страницы падают раз за разом — больше не перезагружаю');
+  crashes.push(now);
+  drag = resizing = null;
+  contents.reload();
 }
 
 // Подложка — сразу под виджетом. Для дочернего окна это делает Windows, для самостоятельного — мы.
@@ -237,6 +364,7 @@ async function heal(reason) {
         new Promise((resolve) => setTimeout(() => resolve('не отвечает'), 2000)),
       ]).catch(() => '?')
       : 'visible';
+    if (!win || !wantShown) return; // пока спрашивали страницу, виджет закрыли или спрятали
     if (page !== 'visible') problems.push(`страница: ${page}`);
     if (!problems.length) return;
 
@@ -257,6 +385,8 @@ async function heal(reason) {
     }
     restack();
     forceRepaint();
+  } catch (e) {
+    log(`самопроверка (${reason}) не удалась: ${e.message}`);
   } finally {
     healing = false;
   }
@@ -267,8 +397,8 @@ async function heal(reason) {
 // размера на 1 px туда и обратно заставляет Chromium пересоздать поверхность окна.
 function forceRepaint() {
   if (!win || win.isDestroyed()) return;
-  if (!drag && !resizing && isShown()) {
-    const b = win.getBounds();
+  if (!drag && !resizing && isShown() && !geo.isAnimating(win)) {
+    const b = boundsNow();
     win.setBounds({ ...b, width: b.width + 1 });
     win.setBounds(b);
   }
@@ -314,7 +444,15 @@ function showWidget() {
   wantShown = true;
   if (win.isMinimized()) win.restore();
   if (!win.isVisible()) win.showInactive();
-  raise();
+  if (settings.pinned) raise();
+  else surface();
+}
+
+// Без закрепления — только поднять над текущими окнами.
+function surface() {
+  win32.bringToTop(win);
+  win.setAlwaysOnTop(false);
+  restack(); // после подъёма: самостоятельный виджет (кнопка на панели задач) подложку за собой не тянет
 }
 
 function hideWidget() {
@@ -325,16 +463,19 @@ function hideWidget() {
   else win.hide();
 }
 
+// Прячет целиком, без сворачивания: кнопка на панели задач тоже пропадает.
+function concealWidget() {
+  wantShown = false;
+  popup.hide();
+  win?.hide();
+}
+
 // Ctrl+Alt+M, щелчок по значку в трее: скрытый виджет — показать, перекрытый — поднять, видимый — скрыть.
 function toggleVisible() {
   if (!isShown()) return showWidget();
   if (isCovered()) {
     if (settings.pinned) raise();
-    else {
-      restack();
-      win32.bringToTop(win);
-      win.setAlwaysOnTop(false); // без закрепления — только поднять над текущими окнами
-    }
+    else surface();
     return;
   }
   hideWidget();
@@ -343,6 +484,8 @@ function toggleVisible() {
 function setTaskbar(enabled) {
   settings.taskbar = enabled;
   settingsStore.save(settings);
+  rebuildTrayMenu();
+  if (!win) return;
   // без кнопки на панели свёрнутый виджет было бы не вернуть — разворачиваем и прячем как обычно
   if (!enabled && win.isMinimized()) {
     win.restore();
@@ -353,14 +496,6 @@ function setTaskbar(enabled) {
   win.setMinimizable(enabled);
   win.setSkipTaskbar(!enabled);
   restack();
-  rebuildTrayMenu();
-}
-
-function rememberPosition() {
-  const b = win.getBounds();
-  settings.x = b.x;
-  settings.y = b.y;
-  settingsStore.save(settings);
 }
 
 function applyLayout(mode, panel) {
@@ -371,14 +506,19 @@ function applyLayout(mode, panel) {
   send('ui:layout', { mode: settings.mode, panel: settings.panel });
 }
 
-// Окно принимает размер текущего вида: экрана состояния или плеера в выбранном режиме.
+// Окно принимает размер текущего вида.
 function resizeToView() {
-  if (!win) return;
-  const target = geo.resizeAnchored(win.getBounds(), geo.sizeFor(settings.mode, settings.panel, settings.dims, view));
-  geo.animateBounds(win, target);
-  settings.x = target.x;
-  settings.y = target.y;
-  settingsStore.save(settings);
+  settingsStore.save(settings); // режим и панель
+  // посреди жеста размер задаёт он; нужный вид окно примет, когда жест закончится (settle)
+  if (win && !drag && !resizing) glide(viewBounds());
+}
+
+// Жест закончился: запоминаем место и приводим окно к размеру вида — за время жеста вид мог смениться.
+function settle() {
+  setHome(geo.clampToArea(boundsNow()));
+  const target = viewBounds();
+  const now = boundsNow();
+  if (['x', 'y', 'width', 'height'].some((k) => target[k] !== now[k])) glide(target, 160);
 }
 
 // Плеер показываем, только когда есть связь и трек; иначе — экран состояния (как renderStatus в renderer.js).
@@ -391,7 +531,7 @@ function syncView() {
 
 function setPinned(pinned) {
   settings.pinned = pinned;
-  win.setAlwaysOnTop(pinned, 'floating');
+  win?.setAlwaysOnTop(pinned, 'floating');
   glow.setPinned(pinned);
   settingsStore.save(settings);
   send('ui:pinned', pinned);
@@ -431,7 +571,20 @@ function setVideoCovers(enabled) {
 function setLyricsOnline(enabled) {
   settings.lyricsOnline = enabled;
   settingsStore.save(settings);
+  send('ui:lyrics-online', enabled); // «не найден» мог устареть — страница спросит текст заново
   rebuildTrayMenu();
+}
+
+function setTrackToasts(enabled) {
+  settings.trackToasts = enabled;
+  settingsStore.save(settings);
+  rebuildTrayMenu();
+}
+
+// Горячая клавиша: команды плееру выполняет страница виджета, как нажатия её кнопок, — даже скрытая.
+function onHotkey(action) {
+  if (action === 'toggle') toggleVisible();
+  else send('ui:command', action);
 }
 
 // --- трей ---
@@ -440,14 +593,16 @@ function rebuildTrayMenu() {
   // проверка обновлений и её состояние; скачанное обновление поставится само, когда музыка не играет
   const update = updater.menuItem();
   tray.setContextMenu(Menu.buildFromTemplate([
-    { label: 'Показать / скрыть', accelerator: HOTKEY, click: toggleVisible },
+    { label: 'Показать / скрыть', accelerator: settings.hotkeys.toggle || undefined, click: toggleVisible },
     { label: 'Поверх всех окон', type: 'checkbox', checked: settings.pinned, click: (i) => setPinned(i.checked) },
     { label: 'Показывать на панели задач', type: 'checkbox', checked: settings.taskbar, click: (i) => setTaskbar(i.checked) },
     { label: 'Свечение под музыку', type: 'checkbox', checked: settings.glow, click: (i) => setGlow(i.checked) },
     { label: 'Видеообложки', type: 'checkbox', checked: settings.videoCovers, click: (i) => setVideoCovers(i.checked) },
     { label: 'Искать текст в LRCLIB', type: 'checkbox', checked: settings.lyricsOnline, click: (i) => setLyricsOnline(i.checked) },
     { label: 'Статус в Discord', type: 'checkbox', visible: discord.configured(), checked: settings.discord, click: (i) => setDiscord(i.checked) },
-    { label: 'Открыть Яндекс Музыку', click: () => ym.focus() },
+    { label: 'Уведомлять о новом треке, когда виджет скрыт', type: 'checkbox', checked: settings.trackToasts, click: (i) => setTrackToasts(i.checked) },
+    { label: 'Горячие клавиши…', click: () => hotkeys.openWindow({ icon: ICON_PATH, theme: lastState?.theme }) },
+    { label: 'Открыть Яндекс Музыку', click: () => ym.launch(CDP_PORT) },
     { type: 'separator' },
     // автозапуск имеет смысл только у установленной копии: из исходников в реестр попал бы electron.exe
     { label: 'Запускать вместе с Яндекс Музыкой', type: 'checkbox', visible: app.isPackaged,
@@ -471,8 +626,28 @@ function createTray() {
 function setStatus(next) {
   if (status === next) return;
   status = next;
+  if (status !== 'not-installed') syncAssets();
   send('ym:status', status);
   syncView();
+}
+
+// Что сейчас с Яндекс Музыкой; null — узнать не удалось, остаётся прежний статус.
+async function detectStatus() {
+  if (bridge.connected || (ym.isInstalled() && await bridge.isPortOpen())) {
+    portFlag = { set: true, until: Date.now() + PORT_WAIT_MS };
+    return bridge.connected ? 'connected' : 'connecting';
+  }
+  if (!ym.isInstalled()) return 'not-installed';
+  const running = await ym.isRunning();
+  if (running === null) return null;
+  if (!running) {
+    portFlag = null;
+    return 'not-running';
+  }
+  // В первые секунды порт закрыт и у запущенной с ним Яндекс Музыки: смотрим на командную строку, иначе
+  // при каждом запуске мелькало бы «запущена без доступа для виджета».
+  portFlag ||= { set: await ym.hasPortFlag(CDP_PORT), until: Date.now() + PORT_WAIT_MS };
+  return portFlag.set && Date.now() < portFlag.until ? 'connecting' : 'no-port';
 }
 
 // Проверка с tasklist может идти дольше интервала опроса — следующая не начинается, пока идёт прежняя.
@@ -481,10 +656,11 @@ async function refreshStatus() {
   if (refreshing) return;
   refreshing = true;
   try {
-    if (bridge.connected) setStatus('connected');
-    else if (!ym.isInstalled()) setStatus('not-installed');
-    else if (await bridge.isPortOpen()) setStatus('connecting');
-    else setStatus((await ym.isRunning()) ? 'no-port' : 'not-running');
+    const detected = await detectStatus();
+    // подключились, пока шла проверка, — её ответ уже устарел
+    const next = bridge.connected ? 'connected' : detected;
+    if (!next) return;
+    setStatus(next);
     followYM();
   } finally {
     refreshing = false;
@@ -514,37 +690,37 @@ function followYM() {
     lastState = null;
     log('Яндекс Музыка закрыта — прячу виджет');
     // прячем целиком, а не сворачиваем: кнопке виджета на панели задач без Яндекс Музыки делать нечего
-    wantShown = false;
-    popup.hide();
-    win?.hide();
+    concealWidget();
   }
   // Её открыли без порта (ярлык, который мы не поправили, автозапуск, ссылка) — только что, пока ничего
   // не играет, перезапускаем с портом. Уже работающую без порта не трогаем: там кнопка на экране состояния.
-  const fresh = wasRunning === false || (wasRunning === null && BACKGROUND);
-  if (status === 'no-port' && fresh && Date.now() - portCheckAt > RELAUNCH_GUARD_MS) relaunchWithPort();
-}
-
-async function relaunchWithPort() {
-  portCheckAt = Date.now();
-  // в первые секунды порт ещё не открыт и у запущенной с ним Яндекс Музыки — смотрим на командную строку
-  if (await ym.hasPortFlag(CDP_PORT)) return;
-  log('Яндекс Музыка открыта без порта для виджета — перезапускаю её с портом');
-  relaunchYM();
+  // После обновления виджета (--updated) она могла играть всё это время, поэтому «только что» — лишь при
+  // входе в Windows.
+  const fresh = wasRunning === false || (wasRunning === null && AT_LOGIN);
+  if (status === 'no-port' && fresh && Date.now() - relaunchedAt > RELAUNCH_GUARD_MS) {
+    log('Яндекс Музыка открыта без порта для виджета — перезапускаю её с портом');
+    relaunchYM();
+  }
 }
 
 // Свой перезапуск Яндекс Музыки: на эти секунды она пропадает из процессов, и связка не должна
 // принять это за её закрытие и прятать виджет.
-function relaunchYM() {
+async function relaunchYM() {
   relaunchedAt = Date.now();
-  return ym.relaunch(CDP_PORT);
+  await ym.relaunch(CDP_PORT);
+  // иначе остался бы ответ про прежний, закрытый процесс: «запущена без порта»
+  portFlag = { set: true, until: Date.now() + PORT_WAIT_MS };
 }
 
 // Включает или выключает связку: ярлыки Яндекс Музыки с портом и запуск виджета в фоне при входе в Windows.
-function linkWithYM(enabled) {
+// atStart — проверка при запуске виджета, а не выбор в меню: автозапуск, отключённый в Диспетчере задач,
+// остаётся отключённым.
+function linkWithYM(enabled, { atStart = false } = {}) {
   if (!app.isPackaged) return; // из исходников в автозапуск попал бы electron.exe
   const changed = ym.patchShortcuts(CDP_PORT, enabled);
   if (changed.length) log(`ярлыки Яндекс Музыки ${enabled ? 'с портом' : 'без порта'}: ${changed.join(', ')}`);
-  app.setLoginItemSettings({ openAtLogin: enabled, args: ['--background'] });
+  const item = app.getLoginItemSettings({ args: ['--background'] }).launchItems?.find((i) => i.name === APP_ID);
+  app.setLoginItemSettings({ openAtLogin: enabled, enabled: atStart && item ? item.enabled : true, args: ['--background'] });
 }
 
 const isLinked = () => app.isPackaged && settings.linked;
@@ -553,14 +729,14 @@ const isLinked = () => app.isPackaged && settings.linked;
 // подключён к ней и ждёт её закрытия, а потом — нового запуска. Свечение и Discord выключаем.
 function sleep() {
   if (sleeping) return;
-  sleeping = { armed: !(ymWasRunning ?? false) };
+  sleeping = { armed: ymWasRunning === false };
+  settings.asleep = true;
+  settingsStore.save(settings);
   followHidden = true;
   log(`закрыт до запуска Яндекс Музыки${sleeping.armed ? '' : ' — жду, пока её закроют и откроют снова'}`);
-  wantShown = false;
-  popup.hide();
-  win?.hide(); // подложка прячется вслед за виджетом (glow.attach)
+  concealWidget(); // подложка прячется вслед за виджетом (glow.attach)
   discord.setEnabled(false);
-  globalShortcut.unregister(HOTKEY);
+  hotkeys.setActive(false);
   tray?.destroy();
   tray = null;
 }
@@ -568,9 +744,11 @@ function sleep() {
 function wake(reason) {
   if (!sleeping) return;
   sleeping = null;
+  settings.asleep = false;
+  settingsStore.save(settings);
   log(`${reason} — возвращаю виджет`);
   createTray();
-  globalShortcut.register(HOTKEY, toggleVisible);
+  hotkeys.setActive(true);
   discord.setEnabled(settings.discord);
   followHidden = false;
   showWidget();
@@ -594,6 +772,7 @@ function startBridge() {
     else {
       // Яндекс Музыку закрыли или она упала: прежнее «играет» не должно висеть в Discord, свечении и обновлении
       lastState = null;
+      trackMenu.forget();
       discord.onPlayerState(null);
       glow.onPlayerState({ ready: false });
       send('ym:state', { ready: false });
@@ -608,6 +787,10 @@ function startBridge() {
       syncView();
       glow.onPlayerState(msg.state);
       discord.onPlayerState(msg.state);
+      toasts.onPlayerState(msg.state, {
+        shouldShow: () => settings.trackToasts && !sleeping && Boolean(win) && !isShown(),
+        onClick: showWidget,
+      });
     } else if (msg.type === 'position') {
       send('ym:position', msg);
       discord.onPosition(msg);
@@ -623,8 +806,27 @@ function startBridge() {
 
 // Виджет запустили сами — запускаем и Яндекс Музыку. Запуск в фоне при входе в Windows её не открывает.
 async function launchYMIfNeeded() {
-  if (ym.isInstalled() && !(await ym.isRunning())) ym.launch(CDP_PORT);
+  if (ym.isInstalled() && (await ym.isRunning()) === false) ym.launch(CDP_PORT);
   refreshStatus();
+}
+
+// Музыка точно не играет: на паузе или Яндекс Музыка закрыта. Без связи с работающей Яндекс Музыкой этого
+// не узнать — тогда обновление виджета ждёт.
+function isMusicIdle() {
+  if (status === 'connected') return !lastState?.playing;
+  return status === 'not-running' || status === 'not-installed';
+}
+
+function openTrackMenu(track) {
+  if (!win || !track?.id) return;
+  trackMenu.popup({
+    window: win,
+    track: { ...track, artists: Array.isArray(track.artists) ? track.artists : [] },
+    act: (name, args) => bridge.act(name, args),
+    focusYM: () => ym.launch(CDP_PORT),
+    report: (title, body) => toasts.show({ title, body }),
+    extra: [{ type: 'separator' }, { label: 'Скрыть виджет', click: hideWidget }],
+  });
 }
 
 // --- IPC ---
@@ -638,10 +840,11 @@ function registerIpc() {
 
   ipcMain.handle('ym:act', (_e, name, args) => bridge.act(name, args));
   ipcMain.handle('lyrics:lookup', (_e, track) => (settings.lyricsOnline ? lrclib.lookup(track) : null));
+  ipcMain.on('lyrics:offset', (_e, key, offset) => lrclib.setOffset(String(key), Number(offset)));
   ipcMain.handle('ym:relaunch', () => relaunchYM());
   ipcMain.handle('ym:launch', () => ym.launch(CDP_PORT));
-  ipcMain.handle('ym:focus', () => ym.focus());
 
+  ipcMain.on('ui:track-menu', (_e, track) => openTrackMenu(track));
   ipcMain.on('ui:layout', (_e, { mode, panel }) => applyLayout(mode, panel));
   ipcMain.on('ui:pin', (_e, pinned) => setPinned(pinned));
   ipcMain.on('ui:glow', (_e, enabled) => setGlow(enabled));
@@ -665,14 +868,14 @@ function registerIpc() {
   ipcMain.on('drag:start', (_e, { screenX, screenY }) => {
     popup.hide();
     geo.cancelAnimation(win);
-    const b = win.getBounds();
+    const b = boundsNow();
     drag = { dx: screenX - b.x, dy: screenY - b.y, width: b.width, height: b.height };
   });
   ipcMain.on('drag:move', (_e, { screenX, screenY }) => {
     if (!drag) return;
     const raw = { x: Math.round(screenX - drag.dx), y: Math.round(screenY - drag.dy), width: drag.width, height: drag.height };
     const { x, y } = geo.magnetize(raw);
-    win.setBounds({ x, y, width: drag.width, height: drag.height });
+    place({ x, y, width: drag.width, height: drag.height });
   });
   // Изменение размера за край: renderer сам определяет край (в полосе — только левый и правый) и шлёт
   // экранные координаты курсора. Размеры считаем от смещения с начала жеста, чтобы обложка
@@ -680,7 +883,9 @@ function registerIpc() {
   ipcMain.on('resize:start', (_e, { edge, screenX, screenY }) => {
     if (view !== 'player') return; // экран состояния фиксированного размера
     geo.cancelAnimation(win);
-    resizing = { edge, bounds: win.getBounds(), cursor: { x: screenX, y: screenY }, dims: settings.dims };
+    const bounds = boundsNow();
+    const dims = geo.dimsFromBounds(bounds, settings.mode, settings.panel, settings.dims);
+    resizing = { edge, bounds, cursor: { x: screenX, y: screenY }, dims };
   });
   ipcMain.on('resize:move', (_e, { screenX, screenY }) => {
     if (!resizing) return;
@@ -693,26 +898,22 @@ function registerIpc() {
     };
     const { bounds: next, dims } = geo.resizeFromEdge(b, proposed, edge, settings.mode, settings.panel, resizing.dims);
     settings.dims = dims;
-    win.setBounds(next);
+    resizing.moved = true;
+    place(next);
   });
   ipcMain.on('resize:end', () => {
     if (!resizing) return;
+    const { moved } = resizing;
     resizing = null;
-    const b = win.getBounds();
-    settings.x = b.x;
-    settings.y = b.y;
-    settingsStore.save(settings);
+    // простой щелчок по краю места не меняет: виджет мог стоять выше только из-за открытой панели
+    if (moved) settle();
+    else resizeToView();
   });
 
   ipcMain.on('drag:end', () => {
     if (!drag) return;
     drag = null;
-    const b = win.getBounds();
-    const clamped = geo.clampToArea(b);
-    if (clamped.x !== b.x || clamped.y !== b.y) geo.animateBounds(win, clamped, 160);
-    settings.x = clamped.x;
-    settings.y = clamped.y;
-    settingsStore.save(settings);
+    settle();
   });
 }
 
@@ -730,7 +931,15 @@ app.whenReady().then(async () => {
   registerIpc();
   createWindow();
   createTray();
-  globalShortcut.register(HOTKEY, toggleVisible);
+  hotkeys.init({
+    settings,
+    onAction: onHotkey,
+    onChange: () => {
+      settingsStore.save(settings);
+      rebuildTrayMenu();
+    },
+  });
+  hotkeys.setActive(true);
   if (win32.available()) {
     setInterval(keepOnTop, COVER_CHECK_MS);
     setInterval(liftPopups, POPUP_CHECK_MS);
@@ -738,22 +947,22 @@ app.whenReady().then(async () => {
   }
   else setInterval(raise, BLIND_RAISE_MS);
   startBridge();
-  discord.setEnabled(settings.discord);
-  if (settings.linked) linkWithYM(true);
+  // виджет обновился, пока был «закрыт до запуска Яндекс Музыки», — остаётся закрытым
+  if (UPDATED && settings.asleep && settings.linked) sleep();
+  else {
+    settings.asleep = false;
+    discord.setEnabled(settings.discord);
+  }
+  setTimeout(() => { if (settings.linked) linkWithYM(true, { atStart: true }); }, LINK_DELAY_MS);
   if (BACKGROUND) refreshStatus();
   else launchYMIfNeeded();
   updater.start({
-    isIdle: () => !lastState?.playing,
+    isIdle: isMusicIdle,
     onChange: rebuildTrayMenu,
     notify: (content) => tray?.displayBalloon({ title: 'Yandex Music Widget', content, iconType: 'custom', icon: nativeImage.createFromPath(ICON_PATH) }),
   });
 
-  screen.on('display-removed', () => win && win.setBounds(geo.clampToArea(win.getBounds())));
-  screen.on('display-metrics-changed', () => {
-    if (!win) return;
-    win.setBounds(geo.clampToArea(win.getBounds()));
-    setTimeout(() => heal('смена параметров экрана'), 500);
-  });
+  for (const event of ['display-added', 'display-removed', 'display-metrics-changed']) screen.on(event, onDisplaysChanged);
   // Падение процесса GPU или страницы: записываем и перерисовываем виджет, когда Chromium поднимет их заново.
   app.on('child-process-gone', (_e, details) => {
     if (details.type !== 'GPU') return;
@@ -762,8 +971,8 @@ app.whenReady().then(async () => {
   });
   app.on('render-process-gone', (_e, contents, details) => {
     log(`страница завершилась: ${details.reason}`);
-    if (win && !win.isDestroyed() && contents === win.webContents) win.reload();
-    else if (glowWin && !glowWin.isDestroyed() && contents === glowWin.webContents) glowWin.reload();
+    if (exiting || details.reason === 'clean-exit') return;
+    if ([win, glowWin, popup.window()].some((w) => w && !w.isDestroyed() && w.webContents === contents)) reviveContents(contents);
   });
   // Сон, выход из сна и разблокировка: поверхность прозрачного окна часто теряется, а Windows об этом молчит.
   for (const event of ['resume', 'unlock-screen']) {
@@ -773,20 +982,17 @@ app.whenReady().then(async () => {
       setTimeout(() => { if (wantShown && isShown()) forceRepaint(); }, 2500);
     });
   }
-  // Зависшая страница виджета: ждём немного и, если не ожила, перезагружаем.
-  let hung = false;
-  win?.on('unresponsive', () => {
-    hung = true;
-    log('страница виджета не отвечает');
-    setTimeout(() => { if (hung && win && !win.isDestroyed()) win.reload(); }, 5000);
-  });
-  win?.on('responsive', () => { hung = false; });
 });
 
 app.on('window-all-closed', (e) => e.preventDefault());
 // Перед выходом останавливаем адаптер в Яндекс Музыке и дописываем настройки на диск.
 let quitting = false;
 app.on('before-quit', (e) => {
+  if (!exiting) {
+    settings.hidden = !wantShown && !followHidden && !sleeping;
+    settingsStore.save(settings);
+  }
+  exiting = true;
   if (!quitting) log('виджет завершает работу');
   if (quitting || !bridge?.connected) return settingsStore.flush();
   e.preventDefault();
@@ -799,4 +1005,4 @@ app.on('before-quit', (e) => {
     app.quit();
   });
 });
-app.on('will-quit', () => globalShortcut.unregisterAll());
+app.on('will-quit', () => hotkeys.setActive(false));

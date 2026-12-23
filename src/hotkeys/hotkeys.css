@@ -1,0 +1,42 @@
+/* Окно горячих клавиш — цвета, шрифты и отступы из токенов Яндекс Музыки, как у виджета. */
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body {
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: var(--ym-spacer-size-m) var(--ym-spacer-size-l) var(--ym-spacer-size-l);
+  overflow: hidden;
+  user-select: none;
+  background: var(--ym-background-color-primary-enabled-player);
+  color: var(--ym-controls-color-secondary-text-enabled_variant);
+  font-family: var(--ym-font-text);
+  font-size: var(--ym-font-size-label-m);
+  line-height: var(--ym-font-line-height-label-m);
+  font-weight: var(--ym-font-weight-medium);
+}
+ul { list-style: none; }
+li { display: grid; grid-template-columns: minmax(0, 1fr) auto 28px; align-items: center; gap: var(--ym-spacer-size-xs); height: 48px; }
+.name small { display: block; font-size: var(--ym-font-size-label-xs); line-height: 1rem; color: var(--ym-controls-color-primary-default-enabled); }
+button { font: inherit; color: inherit; border: none; background: none; cursor: pointer; }
+.combo {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-width: 150px;
+  height: 36px;
+  padding: 0 var(--ym-spacer-size-s);
+  border-radius: var(--ym-radius-size-m);
+  background: var(--ym-controls-color-secondary-default-enabled);
+  color: var(--ym-controls-color-secondary-on_default-enabled);
+}
+.combo:hover { background: var(--ym-controls-color-secondary-default-hovered); }
+.combo.is-empty { color: var(--ym-controls-color-secondary-text-enabled); }
+.combo.is-capturing { background: var(--ym-controls-color-primary-default-enabled); color: var(--ym-controls-color-primary-on_default-enabled); }
+kbd { font: inherit; }
+kbd + kbd::before { content: "+"; margin-right: 4px; opacity: .5; }
+.clear { width: 28px; height: 28px; border-radius: 50%; font-size: 18px; line-height: 1; color: var(--ym-controls-color-secondary-text-enabled); }
+.clear:hover { color: var(--ym-controls-color-secondary-text-hovered); }
+button:focus-visible { outline: 2px solid var(--ym-controls-color-primary-default-enabled); outline-offset: 2px; }
+.hint { font-size: var(--ym-font-size-label-s); line-height: var(--ym-font-line-height-label-s); color: var(--ym-controls-color-secondary-text-enabled); min-height: 2.5em; }

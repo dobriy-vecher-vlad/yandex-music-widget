@@ -5,6 +5,8 @@
   <meta http-equiv="Content-Security-Policy"
         content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline' ymw:; font-src ymw:; img-src https://*.yandex.net https://*.yandex.ru https://*.yandex.com data:; media-src https://*.yandex.net https://*.yandex.ru; connect-src ymw:">
   <title>Yandex Music Widget</title>
+  <!-- запасные цвета и размеры: Яндекс Музыка не установлена или как раз обновляется -->
+  <link rel="stylesheet" href="tokens.css">
   <link rel="stylesheet" href="ymw://tokens/tokens.css">
   <link rel="stylesheet" href="ymw://ym/styles/fonts.css">
   <link rel="stylesheet" href="styles.css">
@@ -82,6 +84,12 @@
             <button class="tab" data-action="tab-lyrics">Текст</button>
           </div>
           <div class="grow"></div>
+          <!-- сдвиг синхронного текста из LRCLIB (shiftLyrics в renderer.js) -->
+          <div class="lyrics-tools">
+            <button class="tab" data-action="lyrics-earlier" title="Показывать текст раньше" aria-label="Показывать текст раньше">−</button>
+            <button class="tab" data-action="lyrics-shift-reset" id="lyrics-shift" title="Сдвиг текста. Щелчок убирает его"></button>
+            <button class="tab" data-action="lyrics-later" title="Показывать текст позже" aria-label="Показывать текст позже">+</button>
+          </div>
           <div class="queue-tools">
             <button class="btn btn-m" data-action="shuffle" title="Перемешать"><svg><use href="#shuffle_xs"/></svg></button>
             <button class="btn btn-m" data-action="repeat" title="Повтор"><svg><use href="#repeat_xs"/></svg></button>

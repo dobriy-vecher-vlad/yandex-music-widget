@@ -23,7 +23,10 @@ window.pop.onShow((data) => {
   render();
   requestAnimationFrame(() => document.body.classList.add('is-open'));
 });
-window.pop.onHide(() => document.body.classList.remove('is-open', 'is-dragging'));
+window.pop.onHide(() => {
+  pointerId = null; // окно спрятали посреди жеста: отпускания уже не будет
+  document.body.classList.remove('is-open', 'is-dragging');
+});
 window.pop.onValue((data) => {
   if (data.kind !== kind) return;
   document.body.classList.toggle('is-off', Boolean(data.off));
@@ -60,8 +63,16 @@ const end = () => {
 };
 level.addEventListener('pointerup', end);
 level.addEventListener('pointercancel', end);
-// колесо — над всем окном: его прозрачное поле под тень немного заходит на кнопку
-document.addEventListener('wheel', (e) => set(value + (e.deltaY < 0 ? 0.05 : -0.05)), { passive: true });
+level.addEventListener('lostpointercapture', end);
+// колесо — над всем окном: его прозрачное поле под тень немного заходит на кнопку; щелчки считаем так же,
+// как wheelLevel в renderer.js
+let wheelRest = 0;
+document.addEventListener('wheel', (e) => {
+  wheelRest += (e.wheelDeltaY / 120) * 0.05;
+  const step = Math.trunc(wheelRest * 100 + Math.sign(wheelRest) * 1e-6) / 100;
+  wheelRest -= step;
+  set(value + step);
+}, { passive: true });
 // всё окно, а не только плашка: прозрачное поле вокруг неё тоже ловит курсор
 document.documentElement.addEventListener('pointerenter', () => window.pop.hover(true));
 document.documentElement.addEventListener('pointerleave', () => window.pop.hover(false));

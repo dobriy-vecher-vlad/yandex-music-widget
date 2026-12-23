@@ -5,11 +5,18 @@ const path = require('path');
 const { app } = require('electron');
 
 const LIMIT = 256 * 1024;
+const MESSAGE_LIMIT = 1000; // одна запись не должна вытеснять остальные (ошибка сети приносит страницу HTML целиком)
 const file = () => path.join(app.getPath('userData'), 'widget.log');
+
+// Одна строка не длиннее limit символов.
+function brief(message, limit = 300) {
+  const text = String(message).replace(/\s+/g, ' ').trim();
+  return text.length > limit ? `${text.slice(0, limit)}…` : text;
+}
 
 function log(message) {
   try {
-    const line = `${new Date().toISOString()} ${message}\n`;
+    const line = `${new Date().toISOString()} ${brief(message, MESSAGE_LIMIT)}\n`;
     const size = fs.existsSync(file()) ? fs.statSync(file()).size : 0;
     if (size > LIMIT) {
       const text = fs.readFileSync(file(), 'utf8');
@@ -21,4 +28,4 @@ function log(message) {
   }
 }
 
-module.exports = { log, file };
+module.exports = { log, brief };
